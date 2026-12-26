@@ -503,6 +503,7 @@ def summarize(path, *, session=None, roundtrip=None):
     """
     replay = _Replay()
     binding = _RecorderBinding()
+    snapshots = None
     export = None
     path = Path(path)
     observed_session = dropped = None
@@ -549,6 +550,12 @@ def summarize(path, *, session=None, roundtrip=None):
                     elif kind == "mcu_summary":
                         replay.rows[kind] += 1
                         export = row
+                    elif kind in {"diagnostic_request", "diagnostic_ack", "diagnostic_line", "diagnostic_skipped"}:
+                        if snapshots is None:
+                            from .diagnostic_snapshots import SnapshotReplay
+                            snapshots = SnapshotReplay()
+                        replay.rows[kind] += 1
+                        snapshots.observe(row, binding)
                     elif kind in {"hello", "hello_ack", "status_tail"}:
                         replay.rows[kind] += 1
                         binding.observe(row)
@@ -591,4 +598,18 @@ def summarize(path, *, session=None, roundtrip=None):
     if export is not None or roundtrip is not None:
         from .water96_diagnostics import correlate
         report["mcu"] = correlate(report, export, roundtrip)
+    if snapshots is not None:
+        boot = None
+        if roundtrip is not None:
+            from .water96_diagnostics import _witness, M56_IMAGE
+            try:
+                boot = _witness(report, M56_IMAGE, roundtrip)["mcu_boot_count"]
+                if not _uint(boot, 0xffffffff) or not boot:
+                    raise ValueError
+            except (KeyError, ValueError, TypeError, AttributeError, IndexError):
+                boot = None
+                snapshots.issues.add("invalid_session_witness")
+        if export is not None and snapshots.device != export.get("device"):
+            snapshots.issues.add("debug_device_mismatch")
+        report["diagnostics"] = snapshots.report(report, binding, boot)
     return report

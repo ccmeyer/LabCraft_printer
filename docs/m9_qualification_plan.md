@@ -39,8 +39,8 @@ resolved the historical M9B.4 verification hold on its tested revision.
 
 ### Before allocating bench time
 
-The **19 Bench cases** identify potential physical observations. M56
-will select the minimum campaign after checking which cases still apply.
+The **19 Bench cases** identify potential physical observations. Before
+admission, select the minimum campaign after checking which cases still apply.
 Group compatible observations only within an admitted workload. Preserve
 independent evidence, recovery boundaries and validated
 [acceptance limits](#acceptance-gates-for-the-matrix).
@@ -60,12 +60,22 @@ adds no wire fields or command permissions. M55 adds [offline Water96
 replay](pi_development_workflow_plan.md#water96-performance-observations)
 for that recorder. Synthetic tests cover calibration and a full array,
 incomplete shutdown, missing samples and mismatched evidence. Physical
-timing and logger delivery remain unverified. M56 reconciles candidate,
-workload, evidence and admission before any M57 attended work. None of
+timing and logger delivery remain unverified. M56 adds [connected snapshots](firmware_checks.md#connected-snapshots).
+Reconcile candidate, workload, evidence and admission before any attended work. None of
 these plans grants machine access. The [old pilot](hil_10p_water_pilot.md)
 requires app `4853f71f`, firmware `3b7358cb` and a same-boot D03 history
 interrupted by later sessions. Preserve its refusals, recovery and
 [closed preview](hil_10o_water_stage.md). Those pins cannot admit M54.
+
+**M56 offline evidence.** The local Production Debug build at `20d88956`
+is stamped `Dec 25 2026 23:44:57` with SHA-256
+`4a43a6b3e47b273169e29d291458c58e5f1da3cc1a95b0151ffa72a036a309b3`.
+It uses 356,192 bytes of flash with 37,024 left and 105,120 bytes of
+linked RAM including reservations. The integrated Debug checks passed
+724 host tests and the target resource checks. The separate Pressure build
+passed. Keep the prior live pins until the exact candidate and revised
+workload have been reconciled. The [connected checkpoint procedure](pi_development_workflow_plan.md#water96-performance-observations)
+describes how to review partial snapshots and the final session separately.
 
 **M54 offline evidence.** The Debug Production artifact at `60700d45` stamped
 `Dec 25 2026 22:28:34` has SHA-256

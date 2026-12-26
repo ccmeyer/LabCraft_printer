@@ -4,6 +4,7 @@ from collections import deque
 from copy import deepcopy
 import json
 from pathlib import Path
+import re
 from threading import Condition
 import time
 
@@ -15,7 +16,7 @@ _CLOSE_TIMEOUT = 1.0
 _RESERVED_FIELDS = {"kind", "seq", "t_ns"}
 
 
-def attach_telemetry(machine, path, session):
+def attach_telemetry(machine, path, session, *, image=None, expired=None):
     """Attach to the existing app callbacks using a new file outside Git worktrees."""
     if getattr(machine, "_telemetry_capture", None) is not None:
         raise ValueError("Telemetry already attached")
@@ -25,12 +26,40 @@ def attach_telemetry(machine, path, session):
     if (not path.is_absolute() or path.resolve() != path
             or any((parent / ".git").exists() for parent in path.parents)):
         raise ValueError("Expected an absolute external telemetry path")
+    from .diagnostic_snapshots import IMAGE, M56_IMAGE, SessionExport
     recorder = _Telemetry(machine, path, session)
+    if image in (IMAGE, M56_IMAGE):
+        recorder.session_export = SessionExport(image=image, record=recorder.record)
+        # Passive logging does not itself grant a command channel.
+        if image == M56_IMAGE and callable(expired):
+            recorder.diagnostics_expired = expired
     machine._telemetry_capture = recorder
     return recorder
 
 
 class _Telemetry:
+    _waiting = None
+    _last_request = None
+
+    def checkpoint_pending(self):
+        """Allow the next idle Qt turns for the two UARTs, never block a thread."""
+        waiting = self._waiting
+        return bool(waiting and not self._closing and time.monotonic() < waiting[1])
+
+    def checkpoint(self, stage, *, full=True, reset=False):
+        """Optional on an authorized app runner, always called from the Qt owner."""
+        if (not hasattr(self, "diagnostics_expired") or self._closing
+                or getattr(self._machine, "_telemetry_capture", None) is not self):
+            return False
+        last = self._last_request
+        try:
+            sent = self._machine.request_diagnostics(stage, full=full, reset=reset)
+        except Exception:
+            sent = False
+        if not sent and self._last_request == last:
+            self.record("diagnostic_skipped", dict(stage=stage))
+        return sent
+
     def __init__(self, machine, path, session):
         from HostBlackBoxLog import EvidenceWriter, MAX_LOG_BYTES
 
@@ -75,6 +104,17 @@ class _Telemetry:
             if len(self._queue) >= MAX_PENDING or payload is None:
                 self.dropped += 1
                 return False
+            if kind == "diagnostic_request":
+                self._last_request = fields.get("sequence")
+                self._waiting = (self._last_request, time.monotonic() + .75, False, False)
+            elif self._waiting:
+                seq, until, accepted, ended = self._waiting
+                if kind == "diagnostic_ack" and fields.get("sequence") == seq:
+                    accepted = True
+                    ended |= fields.get("result") != "accepted"
+                elif kind == "diagnostic_line" and re.match(rf"\[Diag\] {seq} \d+ end ", fields.get("text") or ""):
+                    ended = True
+                self._waiting = None if accepted and ended else (seq, until, accepted, ended)
             self._queue.append(self._row(kind, payload))
             self._wake.notify()
             return True
@@ -116,6 +156,9 @@ class _Telemetry:
 
     def close(self):
         """Detach immediately, then allow a bounded drain on the background writer."""
+        export = getattr(self, "session_export", None)
+        if export is not None and not self._closing:
+            self.record("mcu_summary", export.snapshot())
         if getattr(self._machine, "_telemetry_capture", None) is self:
             self._machine._telemetry_capture = None
         with self._wake:

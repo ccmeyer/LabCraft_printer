@@ -1056,8 +1056,8 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
         from tools.qualification.hil import telemetry_capture
         attach_recorder = telemetry_capture.attach_telemetry
 
-        def late_failure(*args):
-            recorder = attach_recorder(*args)
+        def late_failure(*args, **kwargs):
+            recorder = attach_recorder(*args, **kwargs)
             drain = recorder.close
 
             def close():

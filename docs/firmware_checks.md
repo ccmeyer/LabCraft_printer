@@ -67,12 +67,51 @@ Staged profiles and Developer omit the recorder.
 
 The recorder collects bounded counters in RAM from HELLO. Capture USART1
 on the separate debug adapter through the matching numbered `[Perf]` end
-line. The recorder adds no command or status frames. After an orderly
+line. Passive recording adds no periodic traffic. After an orderly
 GOODBYE and BYE_DONE it scans task margins and exports the summary. A
 missing or stalled logger, new HELLO, CLEAR or second GOODBYE can truncate
 the export. A reset can leave no summary. Preserve the available log and
 crash evidence. Missing lines, nonzero flags or an unmatched session leave
 the affected measurements unverified. Review performance after the run.
+
+#### Connected snapshots
+
+The M56 Production build advertises capability bit 6 in an opted-in
+regulator HELLO. A connected application can request an intermediate
+measurement without CLEAR, GOODBYE, homing or reconnecting. The existing
+shutdown summary still covers the entire session.
+
+| Control | Purpose | Availability |
+| --- | --- | --- |
+| `GET_DIAGNOSTICS` (0x70), P2 = 0 | Copy current counters, heap, timing maxima and interval counts | Idle command path. Steady pressure regulation can continue. |
+| `GET_DIAGNOSTICS` (0x70), P2 = 1 | Include a task stack scan | Idle with regulators inactive |
+| `RESET_DIAGNOSTICS` (0x71), P2 = 0 | Mark a new interval and report its baseline | Same idle conditions as a full snapshot |
+
+Use the app control sequence space. A canonical request contains the
+opcode, low sequence byte, high-bit SEQ32, P1 with the current regulator
+session, and P2, each TLV value four bytes. ACK 0x72 echoes SEQ32 and
+reports accepted or busy. Only one reservation can be pending. A conflicting
+command or an unserved reservation after 100 ms invalidates it. Never retry
+automatically. Malformed or unsupported frames can receive no reply.
+
+An accepted request still needs a complete numbered `[Diag]` report on
+USART1. The recorder sends one line per service opportunity on an idle
+logger, with a 1.5 s export budget. Stop and session changes can truncate
+it. RESET preserves fault history, task and heap low-water marks, pulse
+anchors, all session totals and shutdown evidence. Interval counts include
+observations completed since the mark. Their first gap can start before it.
+Timing maxima remain cumulative.
+
+For physical qualification compare the same workload with and without
+checkpoints on the exact candidate. Retain the copy time, scheduler
+suspension during the scan, maximum intermediate line formatting and
+enqueue time, and elapsed time to the final line. Compare command, status,
+regulator and pulse timing against matched runs. The last line and actual
+UART delivery are outside the line timing. Validate stop responsiveness,
+loss of the debug reader and incomplete reports separately. Offline tests
+cannot establish this overhead on LC-001.
+
+#### Profile differences
 
 For arrays, count starts and intervals within each dispensing command.
 Production reports zero single-train peak windows. Only Pressure captures

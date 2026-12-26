@@ -536,16 +536,12 @@ def watch_app_session(app, components, must_stop):
             if performance_path.exists() or performance_path.is_symlink():
                 raise FileExistsError(TELEMETRY)
             telemetry = attach_telemetry(components.machine, performance_path.with_suffix(".partial"),
-                                         must_stop.telemetry_session)
+                                         must_stop.telemetry_session, image=getattr(must_stop, "telemetry_image", None),
+                                         expired=must_stop)
         except Exception as exc:
             telemetry = None
             with suppress(OSError, ValueError):
                 print(f"Water96 telemetry unavailable ({type(exc).__name__})", flush=True)
-
-        if telemetry is not None:
-            from tools.qualification.hil import water96_diagnostics
-            if getattr(must_stop, "telemetry_image", None) == water96_diagnostics.IMAGE:
-                telemetry.session_export = water96_diagnostics.SessionExport()
 
         setup = install_water96(components.view)
         last_step = None
@@ -581,6 +577,9 @@ def watch_app_session(app, components, must_stop):
                 if telemetry is not None:
                     with suppress(Exception):
                         telemetry.record("stage", {"stage": stage})
+                        if (not interrupted
+                                and stage in ("homed", "prepared", "held", "calibrated", "printed", "returned", "parked")):
+                            telemetry.checkpoint(stage)
 
             install_pickup(app, components, setup, must_stop, record, **scope)
 
@@ -685,9 +684,6 @@ def watch_app_session(app, components, must_stop):
                     return
                 telemetry_finished = True
                 try:
-                    export = getattr(telemetry, "session_export", None)
-                    if export is not None:
-                        telemetry.record("mcu_summary", export.snapshot())
                     _publish(telemetry, performance_path)
                 except Exception as exc:
                     with suppress(OSError, ValueError):

@@ -976,6 +976,31 @@ These diagnostics never change a trial verdict, authorize recovery or
 establish physical delivery. Keep the original Water96 and restoration
 checks. The [Pressure profile](firmware_checks.md) retains its own evidence rules.
 
+**M56 connected checkpoints (offline).** The [snapshot controls](firmware_checks.md#connected-snapshots)
+use the existing application reader. A compatible app HIL runner calls
+`attach_telemetry` with its verified `image` and live `expired` callback,
+then `checkpoint(stage)` on the Qt owner. Use `full=False` for a light
+sample or `reset=True` for an explicit interval mark. Never enable this
+on a case with an incompatible command allowlist, firmware or UART owner.
+The earlier Water96 image and historical Pressure cases retain their pins.
+
+Water96 requests full snapshots after Home, preparation, pickup,
+calibration, printing, return and park when those stages occur. Between
+normal steps the 100 ms timer allows up to 750 ms for both ACK and end
+line, checked on the next tick. Expiry and stop checks run first. Recovery
+does not depend on a diagnostic result. The app records intermediate lines
+as they arrive, including in a partial trace.
+
+Inspect `performance.diagnostics.stages` in the roundtrip or
+`diagnostics.stages` in telemetry replay. `change.since` names the previous
+usable checkpoint. Stack changes refer to the last full scan and show
+changes in free words. `window` reports counts since the last explicit
+mark. A lost mark can leave its interval unverified while later totals
+remain useful. Check `issues`, the boot witness and per-stage `review`
+separately. The replay exit code still describes host and requested final
+MCU evidence. Busy, timeout and incomplete intermediate observations do
+not override it or the original trial outcome.
+
 #### Interrupted Water96 array
 
 The array result stays **failed** after any interruption, even after a

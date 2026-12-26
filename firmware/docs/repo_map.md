@@ -151,6 +151,13 @@ CLEAR and verified homing of both regulators. See the
 ### Pressure sensing and regulation (including valve behavior)
 
 `PressurePerformance.h` holds the fixed-size timing and counter calculations. `LC_PERFORMANCE_RECORDER` in `DiagnosticProfile.h` selects `PressureProbe` for Production and Pressure independently of command admission. Comm, Orchestrator, PressureSensor, PressureRegulator, Printer and Stepper supply observations. The orchestrator clears the completed GOODBYE after BYE_DONE, then collects the task inventory and exports the [session summary](../../docs/firmware_checks.md#session-recorder) on USART1. Test 2006 measures an internal stop and leaves the session open. The summary has no control authority.
+[DiagnosticControl.h](../Core/Inc/DiagnosticControl.h) validates connected
+Production requests and owns the single reservation. Orchestrator checks
+idleness before calling `PressureProbe::requestSnapshot`.
+[DiagnosticSnapshot.h](../Core/Inc/DiagnosticSnapshot.h) holds the interval
+origin, counter copy and export deadline. `pumpSnapshot` emits one debug
+line at a time. See [connected snapshots](../../docs/firmware_checks.md#connected-snapshots).
+
 [PressureRejection.h](../Core/Inc/PressureRejection.h) stores the first
 invalid conversion per Pressure v3–v5 session alongside the existing counters.
 The sensor task records it before recovery. Only the shutdown export formats

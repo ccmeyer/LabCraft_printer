@@ -212,6 +212,8 @@ class _Pickup(QObject):
         self.advancing = True
         try:
             self.check()
+            if self._diagnostics_pending():
+                return
             next(self.steps)
             return
         except StopIteration as result:
@@ -236,6 +238,12 @@ class _Pickup(QObject):
                 f"Water96 automation stopped. Verify motion and clearance. {reason}")
         finally:
             self.advancing = False
+
+    def _diagnostics_pending(self):
+        # Only the next normal action can wait. Expiry, failures and any
+        # protective shutdown still run before this check on every Qt turn.
+        capture = getattr(self.machine, "_telemetry_capture", None)
+        return bool(capture and getattr(capture, "checkpoint_pending", lambda: False)())
 
     def _expected_queue_clear(self):
         clear = self.controller.get_queue_clear_state()
@@ -525,6 +533,8 @@ class _Pickup(QObject):
         self.epoch = self.model.get_motion_trust_epoch()
         yield from self.wait(self.idle, "settled Home")
         self.record("homed")
+        if self._diagnostics_pending():
+            yield
 
     def prepare(self):
         self.view.show_well_plate_tab()
@@ -580,6 +590,8 @@ class _Pickup(QObject):
 
     def load_head(self, slot_button, evidence):
         self.record("prepared", **evidence)
+        if self._diagnostics_pending():
+            yield
         self.click(slot_button, "Confirm")
         _require(self.slot.confirmed, "Slot confirmation failed")
         yield from self.wait(self.idle, "rack readiness")
@@ -630,6 +642,8 @@ class _Pickup(QObject):
                                 "Is the Water head seated in slot 1, the gripper empty and clear, " + final_check)
         yield from self.wait(lambda: self.withdrawn(False), "shutdown readiness")
         self.record("returned", **evidence)
+        if self._diagnostics_pending():
+            yield
         if self.recovery:
             self.verify_unprinted()
 

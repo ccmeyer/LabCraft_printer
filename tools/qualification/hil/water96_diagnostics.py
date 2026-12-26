@@ -2,43 +2,10 @@
 
 import re
 
-
-IMAGE = "a41e6a4e9876063b85e4b3d757b1f346ea32b3a40b8024f18fae604965cfb62d"
-STAMP = "Dec 25 2026 22:28:34"
-MAX_EXPORT = 16 * 1024  # A single v5 report fits one bounded telemetry row.
+from .diagnostic_snapshots import IMAGE, STAMP, M56_IMAGE, M56_STAMP, MAX_EXPORT, SessionExport
 
 
-class SessionExport:
-    """The log thread collects bytes. The Qt owner publishes once after reader stop."""
-
-    def __init__(self):
-        self.device = self.vid_pid = self.issue = None
-        self.goodbye = self.finished = self.stopped = False
-        self.data = bytearray()
-
-    def opened(self, identity):
-        if self.device is not None:
-            self.issue = "multiple_log_readers"
-        self.device = getattr(identity, "system_device", None)
-        self.vid_pid = getattr(identity, "vid_pid", None)
-
-    def feed(self, line):
-        if self.issue:
-            return
-        if self.finished or len(self.data) + len(line) > MAX_EXPORT:
-            self.issue = "extra_or_oversize_export"
-        elif not re.fullmatch(rb"\[Perf\] [ -~]+\r?\n", line):
-            self.issue = "invalid_export_line"
-        else:
-            self.data.extend(line)
-            self.finished = bool(re.match(rb"\[Perf\] \d+ end ", line))
-
-    def snapshot(self):
-        return dict(image=IMAGE, device=self.device, vid_pid=self.vid_pid, goodbye=self.goodbye,
-                    stopped=self.stopped, issue=self.issue, text=self.data.decode("ascii"))
-
-
-def _source(host, export, receipt):
+def _witness(host, image, receipt):
     """The app HELLO sequence alone repeats across boots. Use the owner's SAFE witness."""
     from tools.hil_pilot_contract import WATER96_ACTIONS
 
@@ -53,14 +20,20 @@ def _source(host, export, receipt):
     trial = receipt[receipt["action"].replace("attended-", "operator_")]
     stage = receipt["stages"][0]
     safe = stage["safe_validation"]
-    if (trial["role"] != receipt["action"].replace("attended-", "operator-")
+    stamps = {IMAGE: STAMP, M56_IMAGE: M56_STAMP}
+    if (image not in stamps or trial["role"] != receipt["action"].replace("attended-", "operator-")
             or stage["role"] != "candidate-1" or stage["status"] != "passed"
-            or stage["artifact_sha256"] != IMAGE or stage["live_build_stamp"] != STAMP
+            or stage["artifact_sha256"] != image or stage["live_build_stamp"] != stamps[image]
             or safe["profile"] != "SAFE" or safe["status"] != "passed" or safe["result_count"] != 30
             or safe["run_id"] != trial["prior_run_id"] or stage["collector_evidence"]["run_id"] != trial["prior_run_id"]
             or type(trial["prior_run_id"]) is not int or not 0 < trial["prior_run_id"] < 2**32):
         raise ValueError("candidate_witness_mismatch")
-    if (host["rows"].get("mcu_summary") != 1 or export["image"] != IMAGE
+    return trial
+
+
+def _source(host, export, receipt):
+    trial = _witness(host, export["image"], receipt)
+    if (host["rows"].get("mcu_summary") != 1
             or export["vid_pid"] != "10c4:ea60" or not re.fullmatch(r"/dev/ttyUSB[0-9]{1,3}", export["device"])
             or export["issue"] is not None or export["stopped"] is not True
             or not isinstance(export["text"], str) or not 0 < len(export["text"]) <= MAX_EXPORT):
@@ -138,7 +111,7 @@ def correlate(host, export, receipt):
         except RejectedSamples as exc:
             measured = dict(exc.summaries[0], boot=trial["mcu_boot_count"], sha256=exc.evidence["sha256"])
             issues.append("rejected_sensor_samples")
-        report.update(image=IMAGE, device=export["device"], original_trial_status=trial["status"],
+        report.update(image=export["image"], device=export["device"], original_trial_status=trial["status"],
                       original_roundtrip_status=receipt["status"],
                       measured=measured, coverage="partial")
         report["comparison"] = _compare(host, trial, measured, issues)
