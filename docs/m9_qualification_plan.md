@@ -1,18 +1,19 @@
 # M9A · Qualifying the combined TMC2208 app and firmware
 
-**Strategy approved. M9 acceptance is open.** Start with the
-[49-case matrix](m9_qualification_matrix.csv). Filter by stage, campaign or
-requirement. Each row gives the prior evidence, remaining work, fixture,
-proposed minimum sample, test route, acceptance criteria and records to keep.
-Multiple rows share each printer session.
+**Qualification is open.** Start with the [changed behaviors and failure
+risks](#coverage-of-the-parent-matrix). Use the original
+[49-case matrix](m9_qualification_matrix.csv) to locate evidence and
+candidate measurements. Its campaign order and sample proposals are
+historical. Select new trials for gaps in coverage of the actual changes.
 
 ## Choosing the next check
 
 Join the [evidence review](m9_qualification_evidence.csv) to the original
 matrix by ID. It preserves the [reviewed priorities](application_restructuring.md#water96-evidence-m41)
 from `9934e9d9`, including provisional D03, and identifies the **next
-action** for each case. Retain the original verdicts and measurement requirements. M54
-retires the separate D04 run and carries its observations into F03–F04 and D05. Use **Offline checks** to find existing tests. Paths separated
+action** for each case. Preserve original verdicts. M54 retires the
+separate D04 run and carries its observations into F03–F04 and D05.
+Use **Offline checks** to find existing tests. Paths separated
 by ` | ` identify files to inspect for the relevant behavior. A path carries
 no pass credit. C05 needs a separate measurement decision and H02 needs
 owner disposition, so neither lists an executable check.
@@ -26,7 +27,7 @@ owner disposition, so neither lists an executable check.
 | Conditional | 1 | E05 depends on the observed origin and any change to the reduced path. |
 | Deferred | 1 | C05 remains outside the approved measurement scope. |
 
-The development baseline for this review is `b721ba15`. Its Production
+The pre-recorder baseline for this review is `b721ba15`. Its Production
 image (`ca226aaf`) matches the attended `10bdb59d` trial byte for byte.
 The app and host tools have changed since then. Session
 `c16de2c1-c9e9-4729-a241-40fc65e039bc` recorded 96 distinct wells,
@@ -38,10 +39,11 @@ resolved the historical M9B.4 verification hold on its tested revision.
 
 ### Before allocating bench time
 
-Use this order for the **19 Bench cases**. The number of sessions depends
-on admission, fixture changes and recovery. Group compatible observations
-only within an admitted workload. Keep each required start, independent
-sample, recovery boundary and [acceptance gate](#acceptance-gates-for-the-matrix).
+The **19 Bench cases** identify potential physical observations. M56
+will select the minimum campaign after checking which cases still apply.
+Group compatible observations only within an admitted workload. Preserve
+independent evidence, recovery boundaries and validated
+[acceptance limits](#acceptance-gates-for-the-matrix).
 
 **Do now, offline.** Bind B01–B14 to the selected pair and rehearse each
 new or changed action through refusal and recovery before admission (B14).
@@ -53,14 +55,42 @@ Match [C01–C04 and D01–D03](hil_9s_tracked_resources.md#preceding-dry-eviden
 by image, fixture and workload. Retain the failed reports, timing exceptions
 and limited functional decisions. Leave C05 deferred.
 
-**M54 decision.** Production gains the passive recorder. The wire protocol
-and command admission stay unchanged. M55 must adapt the analyzer and
+**M54 decision.** The Production [session recorder](firmware_checks.md#session-recorder)
+adds no wire fields or command permissions. M55 must adapt the analyzer and
 reject incomplete or inconsistent recordings. M56 reconciles candidate,
 workload, evidence and admission before any M57 attended work. None of
 these plans grants machine access. The [old pilot](hil_10p_water_pilot.md)
 requires app `4853f71f`, firmware `3b7358cb` and a same-boot D03 history
 interrupted by later sessions. Preserve its refusals, recovery and
 [closed preview](hil_10o_water_stage.md). Those pins cannot admit M54.
+
+**M54 offline evidence.** The Debug Production artifact at `60700d45` stamped
+`Dec 25 2026 22:28:34` has SHA-256
+`a41e6a4e9876063b85e4b3d757b1f346ea32b3a40b8024f18fae604965cfb62d`.
+The M53 image matches the [earlier Production build](hil_9e_exit_evidence.md)
+apart from its stamp. The combined gate measured the following sizes.
+
+| Debug Production | Flash used (bytes) | Flash left (bytes) | Linked RAM including reservations (bytes) |
+| --- | ---: | ---: | ---: |
+| M53 | 337,968 | 55,248 | 102,392 |
+| M54 | 352,216 | 41,000 | 104,256 |
+
+The 16 command and 16 ACK slots each gained an eight-byte timestamp,
+using 256 bytes more of the existing FreeRTOS heap. All 18 modeled task
+stacks have positive margin after context, with 160 bytes left on MotorInit,
+264 on Pressure and 384 on PRNT. Actual minima, interrupt latency, recorder
+cost and logger delivery still need a measured run. The `updates` summary
+times counter updates only. Check critical-section and end-to-end timing
+separately. If the candidate fails verification, keep it out of deployment
+and use the matched M53 source and artifact at `27676ada` for comparison.
+Installed release restoration remains a separate guarded procedure.
+
+The linked ELF, Debug binary and tracked image matched byte for byte.
+The Pressure build also passed in isolation. The final host suite passed
+719 tests, including repeated trains and reconnect, CLEAR and GOODBYE
+during export. The 216 focused Python checks covered build profiles,
+resource estimates, service and homing contracts, registry inventory and
+historical report handling. The legacy trial guard refused the new image.
 
 For example, check F03 offline from the Windows worktree.
 
@@ -95,15 +125,16 @@ $files = $case.'Offline checks' -split ' \| '
    [reconnect and Clear](../tools/qualification/app_mcu_suite.py), checking
    fresh session, lost motion trust and synchronized idle counters. The busy
    bounded WAIT → Pause → Clear needs its own guarded action and admission.
-4. **F03–F04 · Healthy Production run.** Rehearse a fresh plan with normal
-   preflight and the [four-well workload](hil_9s_tracked_resources.md).
-   Retain the CP2102, normal head in slot 1, 200 µL and calibrated
-   shallow 384-well geometry for comparison.
-   Record A1–D1 at ten pairs each, requested 20 Hz. Target Pause at B1,
-   check its credit and regulator activity before C1, explicitly Resume
-   and return the head to slot 1. Record actual phase, independent edges,
-   saved credits, timing and task minima. Verify busy overlap without
-   extra UART traffic.
+4. **F03–F04 · Healthy Production run.** Rehearse a fresh Water96 plan
+   with normal preflight, CP2102 capture, 200 µL in slot 1 and calibrated
+   shallow 384-well geometry. Use ten pairs per well at requested 20 Hz.
+   Observe Pause, regulator activity, Resume, return and park. Record
+   actual phase, independent edges, saved credits, timing and task minima.
+   For 96 complete ten-pair commands, expect 960 starts per valve,
+   1,824 adjacent intervals and 864 intervals per valve within commands.
+   Reconcile actual command boundaries, including any calibration activity,
+   before comparing totals. Keep the [four-well example](hil_9s_tracked_resources.md)
+   for replay. Verify busy overlap without adding status traffic.
    Time one idle and one busy lookup on 96 history records, plus repeat,
    cancel and refresh. Keep the 2.5 s silence rule. For **G07** reuse the
    load and timing method in a distinct camera exercise with one fresh and
@@ -145,9 +176,8 @@ $files = $case.'Offline checks' -split ' \| '
 
 **At each boundary** the agent prepares the exact preview, checks the
 candidate, limits and custody, drives the admitted controls and records
-results and restoration (H01). For F03 the operator verifies the initial
-fixture, gripper opening, secure pickup and physical return as described
-on the [run sheet](hil_10h_water_run_sheet.md#what-to-confirm-at-the-pi).
+results and restoration (H01). For F03 retain the Water96 launcher's live
+fixture, gripper readiness, secure pickup and physical return checks.
 Ask the operator once per permitted scope for attendance, fixture, clearance
 and authority. Obtain fresh physical observations, decisions and any
 separately required grants when due. Preserve holds and original verdicts.
@@ -223,10 +253,10 @@ explains the engineering workloads.
 | Profile | Decision |
 | --- | --- |
 | Production | Use for ordinary service, app calibration and tracked F/G work including passive measurements. No new 2149 access. |
-| Pressure | Keep 2149 open-air cadence and historical v5 replay. Retire the duplicate recorder-only D04 campaign. Dry startup, sustained and vacuum records remain workload-specific comparisons. |
+| Pressure | Keep the 2149 probe and attended 2104 workload for engineering comparisons. Preserve historical v5 replay. Dry startup, sustained and vacuum records remain workload-specific comparisons. |
 | PressureHome | Keep reduced-threshold 2149 only for conditional E05. It cannot prove full travel or physical extent. |
 | PressureLimitRefuel and PressureLimitPrint | Keep port-specific 2149 trials for E01–E04. Each geometry needs its own passive predecessor and powered session. |
-| Developer | Keep targeted injection, scheduling, motion and camera benchmarks, cadence, valve gap, gripper stress and gain sweeps for engineering regressions. Do not require the whole suite for Production or transfer its results to the shipped image. |
+| Developer | Retain injection, scheduling, motion and camera benchmarks, cadence, valve gap, gripper stress and gain sweeps as engineering references. The full image [exceeded the flash budget](hil_9d_vacuum_exit.md). Select individual checks only where ordinary commands and host tests leave a gap. |
 
 ## Proposed stages and campaign order
 
@@ -540,13 +570,12 @@ a head dry deliberately. Keep uncertainty visible in the original run.
 | Receipt ordering | Correlate all sent, received and delivered statuses by generation and ordered stream on F2–F5. ACK may overtake a snapshot. The producer emits only the last accepted receipt. An old status cannot overtake a later verified status under the single ordered, non-replaying stream assumption. | If violated, halt acceptance. A synthetic contradiction after a later verified dispense leaves older credit visible. Consider bounded retention sized to observed overlap and hold older unexplained evidence. Review persistence and compatibility before changes. |
 
 Keep the [existing firmware checks](../firmware/AGENTS.md), 100-entry
-inventory and SAFE membership. Any substantial diagnostic proposal needs
-its own approval, failure model, build and pin, flash/RAM and stack cost,
-worst-case timing, overflow behavior, test and rollback plan. No diagnostic
-image belongs in a release. For firmware or HIL tooling changes run the
-required combined Debug gate, compare Production and affected profiles,
-and retain exact same-build artifacts. No new general-purpose FULL or
-actuating test entrypoint is needed for the proposed first work.
+inventory and SAFE membership. Review the failure model, build identity,
+memory cost, timing, overflow behavior, tests and rollback for changes to
+the recorder. Use the same Production bytes for ordinary qualification and
+the release candidate. Keep specialized bench images outside releases.
+Run the combined Debug gate for firmware changes and compare affected
+profiles. Retain exact same-build artifacts.
 
 ## Evidence and handoff
 
