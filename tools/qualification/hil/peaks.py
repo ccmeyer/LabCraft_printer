@@ -178,6 +178,21 @@ def recorder_costs(measured, size, drain_s):
         for row in measured["sessions"]])
 
 
+def screen_memory(session, *, allocations=STACK_WORDS):
+    """Report provisional headroom concerns after collection."""
+    review = []
+    prefix = f"Generation {session['generation']}"
+    for name, free in session["stack_words"].items():
+        allocated = allocations[name]
+        if free > allocated:
+            raise ValueError(f"{prefix} impossible free stack for {name}")
+        if 4 * free < allocated:
+            review.append(f"{prefix} {name} only {free}/{allocated} words free")
+    if session["minimum_heap_bytes"] < 12000:
+        review.append(f"{prefix} minimum heap {session['minimum_heap_bytes']} bytes")
+    return review
+
+
 def screen_campaign(sessions, trains=(), *, app=False):
     """Screen a verified peak capture. Keep excursions distinct from invalid evidence."""
     from statistics import median
@@ -193,14 +208,7 @@ def screen_campaign(sessions, trains=(), *, app=False):
                 or (version == 5) != ("vacuum_exit" in session)):
             raise ValueError("Mixed recorder generations")
         prefix = f"Generation {gen}"
-        for name, free in session["stack_words"].items():
-            allocated = STACK_WORDS[name]
-            if free > allocated:
-                raise ValueError(f"{prefix} impossible free stack for {name}")
-            if 4 * free < allocated:
-                review.append(f"{prefix} {name} only {free}/{allocated} words free")
-        if session["minimum_heap_bytes"] < 12000:
-            review.append(f"{prefix} minimum heap {session['minimum_heap_bytes']} bytes")
+        review.extend(screen_memory(session))
         if app and gen == 2:
             # replay.observations applies the app budgets, including status and ACK.
             continue

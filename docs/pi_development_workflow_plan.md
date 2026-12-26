@@ -945,10 +945,36 @@ observations but omit timing comparisons across rows.
 | Imaging and printing | Trigger to observed acknowledgement measures host timing. Inspect retries, missing edges and frame results separately. Credit intervals include pauses. Use the required Water96 replay and original experiment to verify delivery records. |
 | Faults and stalls | Check recorded events and the underlying MCU log lines. Keyword counts can include benign text. The status stack field is disabled in this Production build. Treat its zero as unavailable. |
 
-Keep SAFE measurements separate from performance during motion. For
-internal task stack, heap, pulse and control-loop timing see the
-[Pressure profile](firmware_checks.md). Water96 still requires its pinned
-Production image. A Pressure profile needs separate qualification.
+**Production recorder replay (M55, offline).** Water96 admission still pins
+the earlier image. M54 adds a [session recorder](firmware_checks.md#session-recorder)
+to Production. For that image the app copies up to 16 KiB of numbered
+`[Perf]` lines from its existing CP2102 reader into one final `mcu_summary`
+row. A matching BYE_DONE allows up to one second for the last lines within
+the existing shutdown waits. No additional serial owner or command is needed.
+Preserve the trace and the original Windows or Pi roundtrip report together.
+Set `$roundtrip` to the report path for a combined replay.
+
+```powershell
+.\env\Scripts\python.exe -B -m tools.qualification.hil replay-telemetry $trace --session $session --roundtrip $roundtrip
+```
+
+With `--roundtrip`, exit 0 requires complete host and MCU coverage. Check
+`performance.mcu` in the owner report or `mcu` in the replay. The analyzer
+matches the trace digest, candidate image, SAFE run and boot counter,
+then checks the app HELLO and the second recorder generation. It compares
+both status chunks, paired starts and within-train intervals with app
+observations and checks saved credits by well. Single-pair imaging triggers
+contribute one phase gap each. A new train resets the timing anchors.
+An aggregate maximum cannot identify the well where it occurred.
+
+Read `measured` for the available timing, stack, heap, pressure and shutdown
+observations. Stack minima can span earlier activity on the same boot.
+Inspect `review` after the run for provisional timing or headroom warnings.
+Missing, inconsistent or interrupted evidence leaves `coverage` partial or
+unavailable with reasons in `issues`. Older traces still support host replay.
+These diagnostics never change a trial verdict, authorize recovery or
+establish physical delivery. Keep the original Water96 and restoration
+checks. The [Pressure profile](firmware_checks.md) retains its own evidence rules.
 
 #### Interrupted Water96 array
 

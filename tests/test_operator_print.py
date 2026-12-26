@@ -696,6 +696,8 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
     assert (code == 0) == (fault in (None, "pickup", "calibration", "array")), remote.get("failure", result)
     if fault == "array":
         assert remote["performance"]["coverage"] == "complete"
+        assert remote["operator_array"]["mcu_boot_count"] > 0
+        assert remote["performance"]["mcu"]["issues"] == ["missing_export"]
     if fault in ("app", "calibration"):
         assert remote["performance"]["coverage"] == "unavailable"
     if fault == "pickup-pending":

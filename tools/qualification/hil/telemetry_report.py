@@ -84,6 +84,8 @@ class _RecorderBinding:
         self.acknowledged = False
         self.chunks = [0, 0]
         self.trains = []
+        self.imaging_pairs = 0
+        self.credits = {}
         self.by_number = {}
         self.issues = set()
 
@@ -103,9 +105,10 @@ class _RecorderBinding:
             else:
                 self.issues.add("invalid_regulator_session")
             return
-        if kind in {"hello_ack", "status", "command", "imager"} and row.get("epoch") != self.epoch:
+        if kind in {"hello_ack", "status", "status_tail", "command", "imager", "credit"} and (
+                not _uint(row.get("epoch")) or row["epoch"] != self.epoch):
             self.issues.add("transport_epoch_mismatch")
-        if kind in {"command", "imager"} and not self.acknowledged:
+        if kind in {"command", "imager", "credit", "status_tail"} and not self.acknowledged:
             self.issues.add("activity_before_hello_ack")
         if kind == "hello_ack":
             seq = row.get("hello_seq")
@@ -113,15 +116,23 @@ class _RecorderBinding:
                 self.issues.add("unexpected_hello_ack")
             else:
                 self.acknowledged = True
-        elif kind == "status":
+        elif kind in {"status", "status_tail"}:
+            if kind == "status_tail" and row.get("regulator_session") != self.regulator_session:
+                self.issues.add("unbound_shutdown_status")
+                return
             # Comm.cpp emits queue depth in chunk 0 and X position in chunk 1.
-            depth, position = row.get("cmd_depth") is not None, type(row.get("X")) is int
+            depth, position = _uint(row.get("cmd_depth")), type(row.get("X")) is int
             if depth == position:
                 self.issues.add("unknown_status_chunk")
             else:
                 self.chunks[int(position)] += 1
         elif kind == "command":
             self._command(row)
+        elif kind == "credit":
+            if row["well"] in self.credits or len(self.credits) >= 96:
+                self.issues.add("unexpected_credit")
+            else:
+                self.credits[row["well"]] = row["count"]
         elif kind == "imager":
             # Each nonzero trigger queues a BOTH train. Frame retries can
             # trigger again, so count attempts rather than selected frames.
@@ -133,18 +144,18 @@ class _RecorderBinding:
             if not _uint(pairs, 1):
                 self.issues.add("unknown_imaging_count")
             elif pairs and row.get("trigger_high_ns") is not None:
-                self._train(None, pairs, False, complete)
+                # Calibration may trigger hundreds of single-pair trains.
+                self.imaging_pairs += pairs
         elif kind == "fault" or (kind == "stage" and row["stage"] in {"failed", "cleanup_failed", "refused"}):
             self.issues.add("interrupted")
 
-    def _train(self, number, pairs, tracked, complete):
+    def _train(self, number, pairs, tracked):
         if len(self.trains) >= 256:
             self.issues.add("train_limit")
             return
-        train = dict(command_number=number, pairs=pairs, tracked=tracked, completed=complete)
+        train = dict(command_number=number, pairs=pairs, tracked=tracked, completed=False)
         self.trains.append(train)
-        if number is not None:
-            self.by_number[number] = train
+        self.by_number[number] = train
 
     def _command(self, row):
         name, event, number = row["command_type"], row["event"], row["command_number"]
@@ -158,7 +169,7 @@ class _RecorderBinding:
             if train or not number or not _uint(pairs, 1000) or not pairs or type(tracked) is not bool:
                 self.issues.add("ambiguous_dispense")
             else:
-                self._train(number, pairs, tracked, False)
+                self._train(number, pairs, tracked)
         elif event == "completed":
             if train is None or train["completed"]:
                 self.issues.add("unmatched_completion")
@@ -177,7 +188,7 @@ class _RecorderBinding:
         if any(not train["completed"] for train in self.trains):
             self.issues.add("incomplete_train")
         return dict(hello_seq=self.hello_seq, hello_count=self.hello_count, regulator_session=self.regulator_session,
-                    status_chunks=self.chunks,
+                    status_chunks=self.chunks, imaging_pairs=self.imaging_pairs, credits=self.credits,
                     trains=self.trains, issues=sorted(self.issues))
 
 
@@ -483,7 +494,7 @@ class _Replay:
         ), credits=credits, imaging=imaging, observations=observations)
 
 
-def summarize(path, *, session=None):
+def summarize(path, *, session=None, roundtrip=None):
     """Read a bounded JSONL trace. Coverage describes the recorder, not machine readiness.
 
     The acceptance timestamps and sequence belong to the host recorder. Epochs
@@ -492,6 +503,7 @@ def summarize(path, *, session=None):
     """
     replay = _Replay()
     binding = _RecorderBinding()
+    export = None
     path = Path(path)
     observed_session = dropped = None
     total = index = previous_at = 0
@@ -534,12 +546,17 @@ def summarize(path, *, session=None):
                     elif kind == "end":
                         _require(_uint(row["dropped"]))
                         dropped = row["dropped"]
-                    elif kind in {"hello", "hello_ack"}:
+                    elif kind == "mcu_summary":
+                        replay.rows[kind] += 1
+                        export = row
+                    elif kind in {"hello", "hello_ack", "status_tail"}:
                         replay.rows[kind] += 1
                         binding.observe(row)
                     else:
                         replay.record(row)
                         binding.observe(row)
+                    if export is not None and kind not in {"mcu_summary", "end"}:
+                        binding.issues.add("activity_after_summary")
                     index += 1
                     previous_at = row["t_ns"]
                 except (KeyError, RecursionError, ValueError):
@@ -566,7 +583,12 @@ def summarize(path, *, session=None):
         issues.append("no_observations")
     else:
         coverage = "complete"
-    return dict(schema="telemetry-report-v1", session=observed_session, coverage=coverage, issues=issues,
-                recorder_binding=binding.report(coverage == "complete"),
-                sha256=digest.hexdigest() if digest is not None else None, rows=dict(replay.rows), dropped=dropped,
-                **replay.report(keep_intervals=coverage == "complete"))
+    report = dict(schema="telemetry-report-v1", session=observed_session, coverage=coverage, issues=issues,
+                  sha256=digest.hexdigest() if digest is not None else None, rows=dict(replay.rows), dropped=dropped,
+                  **replay.report(keep_intervals=coverage == "complete"))
+    if binding.hello_count or export is not None:
+        report["recorder_binding"] = binding.report(coverage == "complete")
+    if export is not None or roundtrip is not None:
+        from .water96_diagnostics import correlate
+        report["mcu"] = correlate(report, export, roundtrip)
+    return report

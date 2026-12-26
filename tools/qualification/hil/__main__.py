@@ -38,6 +38,7 @@ def main():
     telemetry = modes.add_parser("replay-telemetry", help="summarize a saved Water96 telemetry recording")
     telemetry.add_argument("trace", type=Path)
     telemetry.add_argument("--session", required=True)
+    telemetry.add_argument("--roundtrip", type=Path, help="compare Production MCU observations with the saved owner receipt")
     modes.add_parser("preview-qualification")
     modes.add_parser("simulate-qualification")
     modes.add_parser("replay-qualification").add_argument("folder", type=Path)
@@ -48,11 +49,24 @@ def main():
     v5.add_argument("folder", type=Path)
     args = parser.parse_args()
     if args.mode == "replay-telemetry":
-        from .telemetry_report import summarize
+        from .telemetry_report import MAX_BYTES, _unique, _reject_constant, summarize
         if not args.trace.is_file():
             parser.error("Expected a saved telemetry file")
-        report = summarize(args.trace, session=args.session)
+        receipt = None
+        if args.roundtrip is not None:
+            try:
+                if not args.roundtrip.is_file() or args.roundtrip.stat().st_size > MAX_BYTES:
+                    raise ValueError
+                record = json.loads(args.roundtrip.read_bytes(), object_pairs_hook=_unique, parse_constant=_reject_constant)
+                receipt = record.get("remote_roundtrip", record)
+                if not receipt["performance"]["sha256"]:
+                    raise ValueError
+            except (OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError):
+                parser.error("Expected the original Water96 roundtrip with its telemetry digest")
+        report = summarize(args.trace, session=args.session, roundtrip=receipt)
         print(json.dumps(report, indent=2, allow_nan=False))
+        if receipt and report["mcu"]["coverage"] != "complete":
+            return 1
         return 0 if report["coverage"] == "complete" else 1
     if args.mode == "replay-water96":
         from .water96_replay import replay_water96

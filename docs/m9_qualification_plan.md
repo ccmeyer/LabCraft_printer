@@ -56,8 +56,11 @@ by image, fixture and workload. Retain the failed reports, timing exceptions
 and limited functional decisions. Leave C05 deferred.
 
 **M54 decision.** The Production [session recorder](firmware_checks.md#session-recorder)
-adds no wire fields or command permissions. M55 must adapt the analyzer and
-reject incomplete or inconsistent recordings. M56 reconciles candidate,
+adds no wire fields or command permissions. M55 adds [offline Water96
+replay](pi_development_workflow_plan.md#water96-performance-observations)
+for that recorder. Synthetic tests cover calibration and a full array,
+incomplete shutdown, missing samples and mismatched evidence. Physical
+timing and logger delivery remain unverified. M56 reconciles candidate,
 workload, evidence and admission before any M57 attended work. None of
 these plans grants machine access. The [old pilot](hil_10p_water_pilot.md)
 requires app `4853f71f`, firmware `3b7358cb` and a same-boot D03 history

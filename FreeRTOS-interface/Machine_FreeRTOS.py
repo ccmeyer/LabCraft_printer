@@ -9302,6 +9302,15 @@ class Machine(QObject):
             # Even a late result proves reader liveness. It cannot release a
             # fault or reconcile the command queue without matching evidence.
             self._mark_mcu_rx("status", data.get("__host_rx_monotonic_ns"))
+            # GOODBYE invalidates the regulator session before the MCU stops
+            # transmitting. Count in-flight chunks only for offline comparison.
+            if (self._disconnect_in_progress and getattr(self, "_goodbye_seq32", None) is not None
+                    and getattr(getattr(self, "_telemetry_capture", None), "session_export", None) is not None):
+                motion = data.get("Regulator_motion")
+                observe_telemetry(self, "status_tail", {
+                    "epoch": self._transport_epoch, "cmd_depth": data.get("cmd_depth"), "X": data.get("X"),
+                    "regulator_session": motion.get("session") if isinstance(motion, dict) else None,
+                })
             # Check before normal session filtering. Status can still carry
             # old evidence during CLEAR, GOODBYE or the next HELLO.
             observed = self._dispense_review.command if self._dispense_review else self._pending_dispense

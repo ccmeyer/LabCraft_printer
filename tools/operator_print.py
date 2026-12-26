@@ -484,7 +484,7 @@ def app_observation(components, *, compact=False):
         return dict(unavailable=type(exc).__name__, observed_at_s=now)
 
 
-def performance_report(folder, session):
+def performance_report(folder, session, *, roundtrip=None):
     """Summarize only this session's optional trace, after operational checks."""
     try:
         from tools.qualification.hil.telemetry_report import summarize
@@ -497,7 +497,7 @@ def performance_report(folder, session):
             path = partial
         if path.resolve(strict=True) != path or not path.is_file():
             raise ValueError("Unexpected telemetry path")
-        summary = summarize(path, session=session)
+        summary = summarize(path, session=session, roundtrip=roundtrip)
         if len(json.dumps(summary, allow_nan=False)) > 64 * 1024:
             raise ValueError("Oversized telemetry summary")
         return summary

@@ -55,8 +55,8 @@ def test_independent_host_binding(tmp_path):
     report = summarize(path, session="alpha")
     assert report["recorder_binding"] == dict(
         hello_seq=0x80000000, hello_count=1, regulator_session=123, status_chunks=[2, 1], issues=[],
-        trains=[dict(command_number=None, pairs=1, tracked=False, completed=True),
-                dict(command_number=10, pairs=10, tracked=True, completed=True)])
+        imaging_pairs=1, credits={},
+        trains=[dict(command_number=10, pairs=10, tracked=True, completed=True)])
 
 
 @pytest.mark.parametrize("extra, issue", [

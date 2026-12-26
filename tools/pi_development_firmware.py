@@ -1311,6 +1311,8 @@ def execute_firmware(request, owner):
                     if worktree_state(development) != {"head": binding[0], "branch": None, "status": []}:
                         raise ValueError("Print application checkout changed after candidate SAFE")
                     pilot_live_stamp(prior_raw, pilot_build_stamp(artifact.read_bytes()))
+                    # Retain the independent pre-app witness even on an interrupted print.
+                    result.update(mcu_boot_count=boot, prior_run_id=prior_raw["run_id"])
                     folder = session / "operator-print"
                     folder.mkdir(exist_ok=False)
                     result["app_log_path"] = str(folder / "app.log")
@@ -1678,7 +1680,8 @@ def execute_firmware(request, owner):
         report["attendance"] = dict(owner.attendance, gaps=list(owner.attendance["gaps"]))
     if water96 and report.get(probe_key, {}).get("app_log_path"):
         # Preserve the original verdict, including failures and custody holds.
-        report["performance"] = print_session.performance_report(session / "operator-print", session_id)
+        report["performance"] = print_session.performance_report(
+            session / "operator-print", session_id, roundtrip=report)
     atomic_json(report_path, report)
     report["report_path"] = str(report_path)
     report["report_sha256"] = sha_file(report_path)
