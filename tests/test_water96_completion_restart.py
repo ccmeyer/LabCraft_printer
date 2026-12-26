@@ -29,10 +29,19 @@ def test_water96_completion_restart(water96_serial_run, experiment_model_factory
 
     # Exercise the controller's own error handling. Never reconstruct a checkpoint.
     target = "_write_progress_payload" if cut == "before-progress" else "complete_execution_print_intent"
+    sent = run.sent
     with monkeypatch.context() as patch:
         patch.setattr(experiment, target, interrupt)
         run.retire(duplicate=True)
     assert interrupted == [cut]
+    # The host disappears before the abort's queue-clear acknowledgement.
+    # First prove the application itself prevented another dispense.
+    assert experiment.get_execution_plan_sync_error() == f"Interrupted at {cut}"
+    assert run.controller._array_context["finalize_reason"] == "hard_abort"
+    assert run.controller.get_queue_clear_state()["state"] == "pending"
+    run.board.pump_send_queue()
+    assert run.sent == sent + ["CLEAR_QUEUE"]
+    assert run.board._pending_dispense is None and not run.queue
     assert len(run.dispatches) == 7 and len(run.credits) == 6
     run.board._block_dispatch_for_disconnect()
 
@@ -75,4 +84,5 @@ def test_water96_completion_restart(water96_serial_run, experiment_model_factory
     assert len(run.dispatches) == 7
     (tmp_path / f"water96-completion-{cut}.json").write_text(json.dumps(dict(
         simulated=True, cut=cut, well=well["well"], sequence=cmd.command_number,
-        saved=well["saved"], outstanding=well["outstanding"], status=report["status"])))
+        after_failure=run.sent[len(sent):], saved=well["saved"],
+        outstanding=well["outstanding"], status=report["status"])))

@@ -24,8 +24,13 @@ def test_reset_with_unverified_water96_dispense(water96_serial_run, tmp_path, ex
     cmd = start_water96_to_b6(run)
     seq = cmd.command_number
     assert seq == run.last + 1
+    updates = []
+    board.status_updated.connect(updates.append)
     for total in (30, 32):
         deliver_status(board, _terminal(seq=seq, completed=run.last, drop_total=total, **run.position))
+    board.status_updated.disconnect(updates.append)
+    totals = [status["drop_total"] for status in updates if status["Current_command"] == seq]
+    assert totals == [30, 32]
     assert cmd.status == "Executing"
     assert ctrl.get_array_run_state() == "running"
     sent = run.sent
@@ -90,5 +95,5 @@ def test_reset_with_unverified_water96_dispense(water96_serial_run, tmp_path, ex
     assert disconnected.get_execution_resume_eligibility() == info
     assert snapshot(disconnected) == saved
     (tmp_path / f"water96-hold-{case}.json").write_text(json.dumps(dict(
-        simulated=True, drop_totals=[30, 32], well=intent.well_id, sequence=seq, old_session=cmd.param3, new_session=session,
+        simulated=True, drop_totals=totals, well=intent.well_id, sequence=seq, old_session=cmd.param3, new_session=session,
         credits=len(run.credits), dispatches=len(run.dispatches), reason=info["dispense_evidence"])))

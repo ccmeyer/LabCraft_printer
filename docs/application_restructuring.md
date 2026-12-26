@@ -166,7 +166,7 @@ for B6. Use the memory-only serial peer and temporary experiments.
 | --- | --- |
 | [Reset while dispensing](../tests/test_water96_reset_hold.py) | Without a terminal result, or with an incomplete valve pair, B6 remains on hold. The six earlier credits survive. Late success from the previous session cannot authorize review or Start. |
 | [Two completed pairs](../tests/test_water96_review_resume.py) | A restart before verification keeps the hold. After verification the Qt review offers two pairs. Cancel preserves the files. Approval credits them once without printing. A separate Resume Print sends three pairs to B6 and five to each of the other 89 wells. |
-| [Interrupted completion write](../tests/test_water96_completion_restart.py) | Before the checkpoint commits, even five saved drops cannot authorize a retry. After it commits, B6 is complete and B5 still needs five drops. |
+| [Interrupted completion write](../tests/test_water96_completion_restart.py) | The app requests a queue clear and sends no further dispense. The test disconnects before the clear acknowledgement. Without a committed checkpoint, even five saved drops cannot authorize a retry. After it commits, B6 is complete and B5 still needs five drops. |
 
 The runner writes `water96-hold-*.json`, `water96-reviewed.json` and
 `water96-completion-*.json` in the corresponding temporary test directories.
