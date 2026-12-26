@@ -262,7 +262,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     auto waitForBit = [&](EventBits_t bit) -> bool { return orchestrator.waitForBit(bit); };
     auto msToAtLeast1Tick = [](uint32_t ms) -> TickType_t { return Orchestrator::msToAtLeast1Tick(ms); };
     auto performShutdown = [&](uint8_t byeSeq8, uint32_t byeSeq32, bool have32) {
-        orchestrator.performShutdown(byeSeq8, byeSeq32, have32);
+        // Test 2006 measures a stop inside a live session. Leave the
+        // shutdown window and export for the host's actual GOODBYE.
+        orchestrator.performShutdown(byeSeq8, byeSeq32, have32, false);
     };
     auto setImagingDroplets = [&](uint16_t imagingDroplets) {
         orchestrator.setImagingDroplets(imagingDroplets);

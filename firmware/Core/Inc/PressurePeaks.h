@@ -6,6 +6,13 @@
 // The printer never consults these observations to make a control decision.
 namespace PressurePeaks {
 
+// This study can represent one train only. Ordinary Production sessions
+// may mix many commands, including repeated 200-pair trains.
+inline unsigned requestedPairs(bool paired, uint32_t rateHz, uint32_t count, bool cadence) {
+  return DiagnosticProfile::Pressure && paired && rateHz == 20u &&
+         count == (cadence ? 10u : 200u) ? count : 0u;
+}
+
 struct Pulse {
   uint32_t startUs, gapUs;
   uint16_t ordinal, waitMs[4];  // Ready (other), pressure, freshness, mixed

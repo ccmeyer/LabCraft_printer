@@ -8,6 +8,7 @@
 #ifndef INC_LOGGER_H_
 #define INC_LOGGER_H_
 
+#include "DiagnosticProfile.h"
 #include "stm32f4xx_hal.h"
 #include "FaultLine.h"
 #include <cstddef>
@@ -33,7 +34,7 @@ public:
   /// Enqueue a formatted log line
   void log(const char* fmt, ...);
   void fault(const FaultLine& line) { enqueue(line.data(), line.size()); }
-#if defined(LC_PRESSURE_QUALIFICATION) && LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
   bool idleForReport() const { return !_dmaBusy && _head == _tail; }
 #endif
 

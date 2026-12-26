@@ -17,6 +17,10 @@
 #error "Pressure qualification requires the Production base"
 #endif
 
+// Record ordinary Production sessions and the original instrumented bench
+// profile. This switch grants no test selectors or actuation permissions.
+#define LC_PERFORMANCE_RECORDER (LC_PRODUCTION_DIAGNOSTICS && (LC_PRESSURE_QUALIFICATION == 0 || LC_PRESSURE_QUALIFICATION == 1))
+
 namespace DiagnosticProfile {
 constexpr bool Developer = !LC_PRODUCTION_DIAGNOSTICS;
 constexpr bool Pressure = LC_PRESSURE_QUALIFICATION != 0;

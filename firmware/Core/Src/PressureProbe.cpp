@@ -1,5 +1,5 @@
 #include "PressureProbe.h"
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
 #include "Orchestrator.h"
 #include "PressurePeaks.h"
 #include "PressureExit.h"
@@ -52,11 +52,12 @@ inline void record(Action update) {
 
 bool logReady(uint32_t reportStartMs) {
   // Only after BYE_DONE. Never wait on the debug UART during the workload.
-  // Bound a bad/missing logger and abandon export on a new session.
+  // Bound a bad/missing logger and yield to the next session or stop.
   Logger* log = Logger::instance();
   if (!log || !log->handle()) return false;
+  const auto* orch = Orchestrator::instance();
   for (unsigned i = 0; i < 30; ++i) {
-    if (Orchestrator::instance()->_sessionResetRequested ||
+    if (orch->_sessionResetRequested || orch->_shutdownRequested || orch->_clearRequested ||
         HAL_GetTick() - reportStartMs >= 1000u) return false;
     Watchdog_CheckIn(CRASH_TASK_ORCH);
     if (log->idleForReport()) return true;

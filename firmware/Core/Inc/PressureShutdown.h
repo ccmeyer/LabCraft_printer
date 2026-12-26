@@ -3,7 +3,7 @@
 #include "PressureChannel.h"
 #include "PressurePerformance.h"
 
-// Qualification only. All stamps use TIM5, including the two ends of a
+// All stamps use TIM5, including the two ends of a
 // longest accepted print interval. Zero is a real timestamp after wrap.
 namespace PressureShutdown {
 using PressurePerformance::Measurements;

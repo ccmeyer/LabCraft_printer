@@ -107,6 +107,17 @@ TEST(SelfTestCommandPolicy, RetainedIdentityIsOneShotAndRevocable) {
     CHECK_FALSE(running.request(1, 1, true));
 }
 
+TEST(SelfTestCommandPolicy, DefaultImageRecordsWithoutEnablingBenchCommands) {
+#if !LC_PERFORMANCE_RECORDER
+    FAIL("Production must include the passive session recorder");
+#endif
+    CHECK_FALSE(DiagnosticProfile::Developer);
+    CHECK_FALSE(DiagnosticProfile::OpenAir);
+    CHECK_FALSE(DiagnosticProfile::acceptsProduction(2149, false, false));
+    CHECK_FALSE(DiagnosticProfile::acceptsProduction(2149, true, true));
+    CHECK_TRUE(DiagnosticProfile::acceptsProduction(0, false, false));
+}
+
 TEST(SelfTestCommandPolicy, ProductionAcceptsPlainRecoveryAndAllFiveAppTraceRequests) {
     CHECK_TRUE(DiagnosticProfile::acceptsProduction(0, false, false));
     CHECK_FALSE(DiagnosticProfile::acceptsProduction(0, false, true));

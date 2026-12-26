@@ -2,9 +2,9 @@
 
 #include "DiagnosticProfile.h"
 
-// Only the standard Pressure image. The staged profiles and Production
-// compile out the calls, data, extra queue timestamps and log export.
-#if LC_PRESSURE_QUALIFICATION == 1
+// Production and Pressure share passive observations. The staged and
+// Developer builds omit the recorder, queue timestamps and log export.
+#if LC_PERFORMANCE_RECORDER
 #include "PressureShutdown.h"
 struct PressureAdmission;
 struct PressureControlSample;

@@ -8,6 +8,7 @@
 #include "Orchestrator.h"
 #include "PressureRegulator.h"
 #include "PressureQualification.h"
+#include "PressurePeaks.h"
 #include "PressureLimitTrial.h"
 #include "stm32f4xx_hal.h"
 #include "FreeRTOS.h"
@@ -251,7 +252,7 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
   }
 #endif
   LC_PROBE_END(Admission);
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
   if (started && requireReady) PressureProbe::pulse(print ? 0 : 1, _pairedClock.lastUs);
 #endif
   taskEXIT_CRITICAL();
@@ -618,9 +619,8 @@ void Printer::taskLoop() {
       TickType_t periodTicks = pdMS_TO_TICKS(1000u / rateHz);
       if (periodTicks == 0) periodTicks = 1;
       const bool paired = cmd.mode == PulseMode::BOTH && LC_PRESSURE_PORTS > 1;
-#if LC_PRESSURE_QUALIFICATION == 1
-      PressureProbe::newTrain(paired && rateHz == 20u && cmd.count == (_cadence.active ? 10u : 200u)
-                              ? cmd.count : 0u);
+#if LC_PERFORMANCE_RECORDER
+      PressureProbe::newTrain(PressurePeaks::requestedPairs(paired, rateHz, cmd.count, _cadence.active));
 #endif
       const uint32_t spacingUs = paired ? PairedPulseClock::intervalUs(rateHz) :
 #if LC_STAGED_LIMIT

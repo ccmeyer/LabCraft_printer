@@ -7,6 +7,7 @@
 
 #ifndef INC_PRESSUREREGULATOR_H_
 #define INC_PRESSUREREGULATOR_H_
+#include "DiagnosticProfile.h"
 #include "CrashLog.h"
 #include "Stepper.h"
 #include "PressureSensor.h"
@@ -127,7 +128,7 @@ public:
   bool isMotionHoldActive() const { return _motionHoldActive; }
 
   bool isActive() const { return _active; }
-#if defined(LC_PRESSURE_QUALIFICATION) && LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
   bool ownsProbeTask(TaskHandle_t handle) const { return handle == _taskHandle; }
 #endif
   bool idleForSensorDiagnostic() const { return !_active && !_homing && !_resetting && !_stepping; }

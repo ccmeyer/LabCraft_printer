@@ -167,12 +167,12 @@ extern "C" void HAL_UART_RxCpltCallback(UART_HandleTypeDef* huart) {
 }
 
 void Comm::setStatusPaused(bool p) {
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
     taskENTER_CRITICAL();
     PressureProbe::statusPaused(p);
 #endif
     _statusPaused = p;
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
     taskEXIT_CRITICAL();
 #endif
 }
@@ -183,7 +183,7 @@ void Comm::handlePacket(const uint8_t* buf, uint8_t len) {
   if (buf[0] == RegulatorMotion::Recover && !RegulatorMotion::recoveryFrame(buf, len)) return;
 
   Orchestrator::Command oc{};
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
   oc.received = PressureProbe::now();
 #endif
   const auto decoded = CommCodec::decodeCommand(buf, len);
@@ -665,7 +665,7 @@ void Comm::statusTask() {
                 if (includeReceipt) tryAppendBytes(payload, sizeof(payload), idx, TAG_DISPENSE_RESULT,
                     reinterpret_cast<const uint8_t*>(&receipt), sizeof(receipt));
 
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
           const auto tx = PressureProbe::attempt(0);
           const bool sent = sendFrameWithTimeout(_huart, payload, idx, kCommTxTimeoutMs);
           PressureProbe::result(0, tx, sent);
@@ -778,7 +778,7 @@ void Comm::statusTask() {
                 if (includeReceipt) tryAppendBytes(payload, sizeof(payload), idx, TAG_DISPENSE_RESULT,
                     reinterpret_cast<const uint8_t*>(&receipt), sizeof(receipt));
 
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
           const auto tx = PressureProbe::attempt(1);
           const bool sent = sendFrameWithTimeout(_huart, payload, idx, kCommTxTimeoutMs);
           PressureProbe::result(1, tx, sent);

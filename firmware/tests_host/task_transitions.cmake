@@ -25,6 +25,8 @@ function(task_section out unit start stop)
 endfunction()
 
 task_section(HELLO Orchestrator "case CMD_HELLO: {" "case CMD_GOODBYE:")
+task_section(SESSION_CLOSE Orchestrator "if (_shutdownRequested) {" "if (recoveringRegulators()) {")
+task_section(REPORT_READY PressureProbe "bool logReady(" "const char* const metrics")
 task_section(DRAIN Orchestrator "if (_clearRequested) {" "// small grace period")
 task_section(RETIRE Orchestrator "void Orchestrator::retireAcceptedPendingCommands()" "void Orchestrator::applyPauseAfterWatermark")
 task_section(ACK Orchestrator "void Orchestrator::drainAckQueue()" "#if LC_PRODUCTION_DIAGNOSTICS")

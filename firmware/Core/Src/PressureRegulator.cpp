@@ -564,7 +564,7 @@ void PressureRegulator::prepareStart(bool transportResume) {
 }
 
 void PressureRegulator::wakeAfterStart() {
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
   PressureProbe::loop(_sensorPort, true);
 #endif
   if (_taskHandle) vTaskResume(_taskHandle);
@@ -863,7 +863,7 @@ void PressureRegulator::openValve() {
     _pressureOk = false;
     _pulseReadiness = {};
     HAL_GPIO_WritePin(_valvePort, _valvePin, GPIO_PIN_SET);
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
     PressureProbe::ventCommand(_sensorPort, true);
 #endif
     taskEXIT_CRITICAL();
@@ -871,7 +871,7 @@ void PressureRegulator::openValve() {
 void PressureRegulator::closeValve() {
     taskENTER_CRITICAL();
     HAL_GPIO_WritePin(_valvePort, _valvePin, GPIO_PIN_RESET);
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
     PressureProbe::ventCommand(_sensorPort, false);
 #endif
     if (_vent.open) {
@@ -1028,7 +1028,7 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
       _homing = false;
       _homeOrigin = HomeInterruptionPolicy::Origin::None;
       _activeHomeCancelToken = nullptr;
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
       PressureProbe::loop(_sensorPort, true);
 #endif
       taskEXIT_CRITICAL();
@@ -1235,14 +1235,14 @@ RegulatorMotion::Reason PressureRegulator::moveAndVerify(
   const uint32_t start = HAL_GetTick();
   RegulatorMotion::Progress progress;
   progress.begin(start);
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
   if (exitReset) PressureProbe::exitArm(start, origin, rate, timeout);
 #endif
   for (;;) {
     if (caller != CRASH_TASK_NONE) Watchdog_CheckIn(caller);
     const auto move = _stepper->getLastDirectMoveSnapshot();
     if (move.state != Stepper::DirectMoveState::Running) {
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
       if (exitReset) PressureProbe::exitObserve(move.targetPosition, move.endPosition,
                                                move.requestedEdges, move.emittedEdges);
 #endif
@@ -1302,7 +1302,7 @@ bool PressureRegulator::resetSyringe(CrashTaskId callerWatchdogTaskId, bool vacu
                         sensor.refuelExit().firstNormal() && exitPermittedLocked(sensor) &&
                         !_vent.open && !isValveOpen() && _stepper->regulatorDriveIdle();
       if (open) openValve();
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
       if (open) PressureProbe::exitOpen(_vent.open && isValveOpen());
 #endif
       taskEXIT_CRITICAL();
@@ -1329,7 +1329,7 @@ bool PressureRegulator::resetSyringe(CrashTaskId callerWatchdogTaskId, bool vacu
     taskENTER_CRITICAL();
     closeValve();
     if (vacuumExit) PressureSensor::instance()->refuelExit().closed();
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
     if (vacuumExit) PressureProbe::exitClose(PressureSensor::instance()->refuelExit().serial,
                                              !_vent.open && !isValveOpen(), uint8_t(reason));
 #endif
@@ -1353,7 +1353,7 @@ bool PressureRegulator::resetSyringe(CrashTaskId callerWatchdogTaskId, bool vacu
     const bool resetOk = !canceled && reason == RegulatorMotion::Reason::None && !Orchestrator::regulatorBlocked() &&
                          (!vacuumExit || (!Orchestrator::vacuumInhibited() && slices == 50 &&
                           xTaskGetTickCount() - start >= 50u * slice && exitEndpoint()));
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
     if (vacuumExit) PressureProbe::exitSettle(uint8_t(slices), xTaskGetTickCount() - start, resetOk);
 #endif
     if (resetOk && !vacuumExit) Printer::instance()->resumeDispense();
@@ -1490,7 +1490,7 @@ bool PressureRegulator::commitVacuumTarget(int32_t target, bool vacuum, bool res
         printer->permitDispenseLocked();
       }
       Orchestrator::retireVacuumCommandLocked();
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
       if (!vacuum) PressureProbe::exitPublish(sensor->refuelExit().serial, _target,
                                               Orchestrator::getLastCmdNum(), Orchestrator::getLastRetiredCmdNum());
 #endif
@@ -1581,7 +1581,7 @@ bool PressureRegulator::waitForAmbient(PressureSensor& sensor, CrashTaskId calle
       if (ready) {
         // The R acquisition reservation shares this lock. No transfer can
         // straddle the validation change. Task suspension and driver stop follow.
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
         PressureProbe::exitSwitch(exit.serial, now);
 #endif
         _active = false;
@@ -1608,7 +1608,7 @@ bool PressureRegulator::exitVacuumMode(int32_t restoreTargetRaw,
     const uint32_t entered = HAL_GetTick();
     exit.begin(wasVacuumMode, factoryCleanup, owner->dispenseSession(),
                Orchestrator::getCurrentCmdNum(), sample, entered);
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
     if (wasVacuumMode && !factoryCleanup)
       PressureProbe::exitBegin(entered, exit.session, exit.sequence, exit.serial, _target, restoreTargetRaw, sample);
 #endif
@@ -1707,14 +1707,14 @@ bool PressureRegulator::continuePressureWait(PressureResponse::ReadyWait& wait) 
 
 bool PressureRegulator::isPressureOk(PressureAdmission* observation) const {
   if (Orchestrator::regulatorBlocked()) {
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
     PressureProbe::denied(_sensorPort, PressurePerformance::Safety);
 #endif
     return false;
   }
   const auto* sensor = PressureSensor::instance();
   if (sensor == nullptr) {
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
     PressureProbe::denied(_sensorPort, PressurePerformance::Invalid);
 #endif
     if (observation) observation->now = HAL_GetTick();
@@ -1726,7 +1726,7 @@ bool PressureRegulator::isPressureOk(PressureAdmission* observation) const {
   const bool ready = _active && pressurePathAvailable() && _pressureOk &&
       _pulseReadiness.qualifiedFor(sample, now, _readyCfg.consecutiveSamples) &&
       PressureRegulatorMath::pressureReadyForRequestedTarget(sample.raw, _target, _printTol, isTargetRamping());
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
   if (!ready) PressureProbe::denied(_sensorPort, PressurePerformance::reason(
       sample.valid, sample.freshAt(now), sensor->isSafetyFaultLatched(_sensorPort),
       !_active || _homing || _resetting || _motionHoldActive, _vent.open || isValveOpen(),
@@ -1750,7 +1750,7 @@ void PressureRegulator::controlLoop() {
   _synchronizeWatchdogParticipation();
   Logger::instance()->log("CONTROL LOOP\r\n");
   for (;;) {
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
     PressureProbe::loop(_sensorPort);
 #endif
     _checkInWatchdogIfEligible();

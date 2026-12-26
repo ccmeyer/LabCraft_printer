@@ -1,5 +1,6 @@
 #include "CppUTest/TestHarness.h"
 #include "PressurePeaks.h"
+#include "PressurePerformance.h"
 #include <initializer_list>
 
 using PressurePeaks::Recorder;
@@ -17,6 +18,36 @@ void fire(Recorder& r, uint32_t us) {
   r.started(port, s, s.now, us);
   r.finish(port, true);
 }
+}
+
+TEST(PressurePeaks, ProductionCountsWater96AndRepeatedLongTrainsWithoutSingleTrainWindows) {
+  using namespace PressurePerformance;
+  Recorder peaks{};
+  Measurements data{};
+  uint32_t ms = 0;
+  auto train = [&](unsigned pairs) {
+    data.newTrain();
+    peaks.begin(PressurePeaks::requestedPairs(true, 20, pairs, false));
+    for (unsigned i = 0; i < 2 * pairs; ++i) {
+      data.pulse(i % 2, {ms * 1000u, ms});
+      ms += 25;
+    }
+    ms += 750;  // Inter-well delay must stay out of within-train timing.
+  };
+  for (unsigned well = 0; well < 96; ++well) train(10);
+  LONGS_EQUAL(960, data.starts[0]);
+  LONGS_EQUAL(960, data.starts[1]);
+  LONGS_EQUAL(96 * 19, data.times[PhaseGap].stats.count);
+  LONGS_EQUAL(96 * 9, data.times[PulseP].stats.count);
+  LONGS_EQUAL(96 * 9, data.times[PulseR].stats.count);
+  train(200);
+  train(200);
+  data.finish();
+  CHECK(peaks.complete(data.starts[0], data.starts[1]));
+  LONGS_EQUAL(0, peaks.pairs);
+  LONGS_EQUAL(25000, data.times[PhaseGap].stats.high);
+  LONGS_EQUAL(50000, data.times[PulseR].stats.high);
+  LONGS_EQUAL(0, data.errors);
 }
 
 TEST(PressurePeaks, MatchesAllIntervalsOfFullTrainAndRetainsFirstTie) {

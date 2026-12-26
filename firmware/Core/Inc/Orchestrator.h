@@ -195,7 +195,7 @@ public:
     uint8_t tracePulseUsLen = 0;
     uint8_t tracePulseCountLen = 0;
     uint8_t traceFrequencyHzLen = 0;
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
     PressurePerformance::Stamp received{}; // Internal only, never serialized.
 #endif
 
@@ -404,7 +404,7 @@ public:
   volatile uint32_t _regulatorClearPending = 0;
   void recoverRegulators();
   uint8_t _activeOpcode = 0;
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
   PressurePerformance::HelloSequence _probeHello{};
 #endif
 #if LC_PRODUCTION_DIAGNOSTICS
@@ -435,7 +435,7 @@ public:
   struct AckMessage {
       uint8_t ackCmd = 0;
       uint8_t seq8 = 0;
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
       bool adjacentIdentityHello = false; // Internal only, occupies alignment padding.
 #endif
       uint32_t seq32 = 0;
@@ -446,7 +446,7 @@ public:
       uint32_t expectedSeq32 = 0;
       bool includeCapabilities = false;
       uint32_t capabilities = 0;
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
       PressurePerformance::Stamp created = PressureProbe::now();
 #endif
   };
@@ -468,8 +468,7 @@ public:
   void retireIfRegulatorsHealthy();
   void discardInterruptedHomes();
 
-//  void performShutdown(uint8_t byeSeq);
-  void performShutdown(uint8_t byeSeq8, uint32_t byeSeq32, bool have32);
+  void performShutdown(uint8_t byeSeq8, uint32_t byeSeq32, bool have32, bool endSession);
 
 #if (LC_HAS_IMAGING > 0)
 

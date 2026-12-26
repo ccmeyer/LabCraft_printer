@@ -57,17 +57,31 @@ For regulator qualification, the Pressure profile adds the existing attended 214
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug -DiagnosticsProfile Pressure
 ```
 
-Only the standard Pressure profile includes the [M4.5B performance summary](tmc2208_production_reliability_plan.md#45b--add-lightweight-diagnostic-measurements).
-It collects bounded counters during a session and emits numbered `[Perf]` lines
-on the separate USART1 debug log after an orderly shutdown. Preserve that
-log through the matching end line. The self-test report alone does not
-contain these measurements. [Pressure v4](hil_8e7e_recorder.md)
-retains the [v3 first rejection](hil_6e3d1_rejections.md) and adds a
-short window of readings around the shutdown vent commands.
-[Pressure v5](hil_9e_exit_evidence.md) also records one monitored
-vacuum exit. The current build checks the v5 header, rejection,
-shutdown, EXIT, peak and end markers and excludes
-them from other profiles. Only the reviewed v5 build can proceed to
+### Session recorder
+
+Use **Production** for normal use and routine qualification. It shares the
+[v5 performance summary](hil_9e_exit_evidence.md) with Pressure, while
+retaining Production's command restrictions. The build verifies both
+recorder markers and the absence of bench-only selectors on Production.
+Staged profiles and Developer omit the recorder.
+
+The recorder collects bounded counters in RAM from HELLO. Capture USART1
+on the separate debug adapter through the matching numbered `[Perf]` end
+line. The recorder adds no command or status frames. After an orderly
+GOODBYE and BYE_DONE it scans task margins and exports the summary. A
+missing or stalled logger, new HELLO, CLEAR or second GOODBYE can truncate
+the export. A reset can leave no summary. Preserve the available log and
+crash evidence. Missing lines, nonzero flags or an unmatched session leave
+the affected measurements unverified. Review performance after the run.
+
+For arrays, count starts and intervals within each dispensing command.
+Production reports zero single-train peak windows. Only Pressure captures
+those windows and the extra 2104 trace snapshots. Both profiles keep the
+[first rejected reading](hil_6e3d1_rejections.md), the [shutdown vent
+window](hil_8e7e_recorder.md) and space for one monitored vacuum exit.
+See the [qualification plan](m9_qualification_plan.md#choosing-the-next-check)
+for the Production evidence still needed. A v5 marker alone grants no
+access to historical trials. Only the reviewed Pressure v5 build can proceed to
 [C01](pi_development_workflow_plan.md#c01-on-lc-001),
 [C02](pi_development_workflow_plan.md#c02-on-lc-001),
 [C03](hil_9k_c03.md), [C04](hil_9m_c04.md) or [D12](hil_9o_d12.md).

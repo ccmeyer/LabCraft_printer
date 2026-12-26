@@ -158,7 +158,7 @@ void runGripperOpenWatchdogCrashTest() {
 void maybeSendResetReport(uint8_t seq8, uint32_t seq32, bool hostReady) {
   CrashLogSnapshot snap{};
   CrashLog_GetSnapshot(&snap);
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
   PressureProbe::exitBoot(snap.bootCount);
 #endif
   if (!ResetReport_ShouldAttemptDelivery(&snap, hostReady, s_resetReportSent)) {
@@ -332,7 +332,7 @@ void Orchestrator::signalFreshHomeStop() {
 }
 
 BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigherPriorityTaskWoken) {
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
     const bool adjacentHello = _probeHello.observe(
         cmd.cmd == CMD_HELLO && cmd.identityFrame && cmd.hasSeq32 && cmd.seq32 != 0);
 #endif
@@ -410,7 +410,7 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 #if LC_PRESSURE_PORTS > 1
           if (optIn) ack.capabilities |= TRANSPORT_CAP_DISPENSE_RESULT;
 #endif
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
           ack.adjacentIdentityHello = adjacentHello;
           const auto queued = enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
           if (queued != pdPASS) _probeHello.observe(false);
@@ -1593,7 +1593,7 @@ void Orchestrator::drainAckQueue() {
   while (xQueueReceive(_ackQueue, &ack, 0) == pdTRUE) {
     if (ack.ackCmd == CMD_HELLO_ACK &&
         (_sessionDrain != SessionDrain::None || !Watchdog_TaskReady())) continue;
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
     if (ack.ackCmd == CMD_HELLO_ACK)
       PressureProbe::begin(ack.includeSeq32 ? ack.seq32 : ack.seq8, ack.adjacentIdentityHello);
     PressureProbe::latency(true, ack.created);
@@ -1922,8 +1922,14 @@ void Orchestrator::_run() {
 	  const uint32_t seq32  = _inFlight.hasSeq32 ? _inFlight.seq32 : _currentCmdNum;
 	  const bool     have32 = _inFlight.hasSeq32;
 
-	  performShutdown(seq8, seq32, have32);
+	  performShutdown(seq8, seq32, have32, true);
 	  _shutdownRequested = false;
+#if LC_PERFORMANCE_RECORDER
+      // BYE_DONE has been sent. Let HELLO interrupt export and never clear
+      // a second GOODBYE received while the debug UART is draining.
+      PressureProbe::shutdown();
+      continue;
+#endif
 	}
 
 	if (recoveringRegulators()) {
@@ -1966,7 +1972,7 @@ void Orchestrator::_run() {
         if (_regulatorFault.blocked() || _sessionDrain != SessionDrain::None) continue;
         // We got a real command—execute it
         CrashLog_SetActiveContext(CRASH_TASK_ORCH, static_cast<uint8_t>(cmd.cmd));
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
         PressureProbe::latency(false, cmd.received);
 #endif
         executeCommand(cmd);
@@ -2336,7 +2342,7 @@ void Orchestrator::executeCommand(const Command &cmd) {
           // Ends the flash trigger monitoring task
             _disarmFlashSession("stop", true);
         	if (_flashTaskHandle) {
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
             PressureProbe::retiringFlashTask(_flashTaskHandle);
 #endif
         		vTaskDelete(_flashTaskHandle);
@@ -2830,7 +2836,7 @@ void Orchestrator::executeCommand(const Command &cmd) {
       // sequence and the tail for cancellation, never successful retirement.
       // A real fault owns its own retained evidence and recovery sequence.
       taskENTER_CRITICAL();
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
       if (cmd.cmd == CMD_REFUEL_VACUUM_EXIT) {
         const uint8_t stops = _pauseRequested | (_paused << 1) | (_clearRequested << 2) |
                               (_shutdownRequested << 3) | (_sessionResetRequested << 4);
@@ -2918,7 +2924,7 @@ void Orchestrator::retireIfRegulatorsHealthy() {
   taskEXIT_CRITICAL();
 }
 
-void Orchestrator::performShutdown(uint8_t byeSeq8, uint32_t byeSeq32, bool have32)
+void Orchestrator::performShutdown(uint8_t byeSeq8, uint32_t byeSeq32, bool have32, bool endSession)
 {
 //  Logger::instance()->log("Shutdown start\r\n");
   Watchdog_CheckIn(CRASH_TASK_ORCH);
@@ -2932,7 +2938,7 @@ void Orchestrator::performShutdown(uint8_t byeSeq8, uint32_t byeSeq32, bool have
   // 2) Stop background tasks/services
   _disarmFlashSession("shutdown", true);
   if (_flashTaskHandle) {
-#if LC_PRESSURE_QUALIFICATION == 1
+#if LC_PERFORMANCE_RECORDER
     PressureProbe::retiringFlashTask(_flashTaskHandle);
 #endif
     vTaskDelete(_flashTaskHandle);
@@ -2941,8 +2947,8 @@ void Orchestrator::performShutdown(uint8_t byeSeq8, uint32_t byeSeq32, bool have
 //
 //  // 3) Pressure regulators and valves safe
   PressureRegulator::regP().pause();
-#if LC_PRESSURE_QUALIFICATION == 1
-  PressureProbe::armShutdown();
+#if LC_PERFORMANCE_RECORDER
+  if (endSession) PressureProbe::armShutdown();
 #endif
   PressureRegulator::regP().openValve();
 
@@ -3005,9 +3011,6 @@ void Orchestrator::performShutdown(uint8_t byeSeq8, uint32_t byeSeq32, bool have
 //  Comm::instance()->sendCommandByte(CMD_BYE_DONE, byeSeq);
   Watchdog_CheckIn(CRASH_TASK_ORCH);
   Comm::instance()->sendAckWithSeq32(CMD_BYE_DONE, byeSeq8, byeSeq32, have32);
-#if LC_PRESSURE_QUALIFICATION == 1
-  PressureProbe::shutdown();
-#endif
 }
 
 void Orchestrator::_logHomeTaskStackUsage(const char* taskName,

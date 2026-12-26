@@ -71,6 +71,9 @@ static int armAttempts;
 #define pregMsToAtLeast1Tick(x) (x)
 struct Logger {
     static Logger* instance() { static Logger l; return &l; }
+    bool connected=true, idle=false;
+    bool handle() const { return connected; }
+    bool idleForReport() const { return idle; }
     void log(const char*, ...) {}
 };
 struct Printer {
@@ -254,6 +257,7 @@ struct Comm {
     void sendAckWithSeq32(...) { ++acks; }
 };
 
+namespace PressureProbe { void shutdown(); }
 struct Orchestrator {
     enum class SessionDrain { None, Requested, Unsettled, Settled };
     SessionDrain _sessionDrain=SessionDrain::None;
@@ -374,6 +378,19 @@ struct Orchestrator {
     bool restartInterruptedAutonomousHomes();
     void maybeSendResetReport(...) {}
     void drainAckQueue();
+    uint32_t byeDone=0;
+    void performShutdown(uint8_t, uint32_t seq, bool, bool endSession) {
+        CHECK(_shutdownRequested && endSession);
+        _pauseRequested=false;
+        byeDone=seq;
+    }
+    void closeSession() {
+        for (int turn=0;turn<1;++turn) {
+#define LC_PERFORMANCE_RECORDER 1
+            @SESSION_CLOSE@
+#undef LC_PERFORMANCE_RECORDER
+        }
+    }
     bool pauseAwareDelayTicks(TickType_t&);
     int enqueueAckFromISR(AckMessage a, int*) { acks.item=a; ++acks.depth; return pdPASS; }
     void executeCommand(Command cmd) { ++executions; if (realHome) dispatchVacuum(cmd); }
@@ -407,6 +424,13 @@ struct Orchestrator {
 @HOME@
 static Orchestrator* owner;
 Orchestrator* Orchestrator::instance() { return owner; }
+namespace PressureProbe {
+@REPORT_READY@
+void shutdown() {
+    CHECK(owner->byeDone);
+    CHECK_FALSE(logReady(now));
+}
+}
 static int port;
 static void interruptHome() {
     CHECK(ports[port].cancelActiveHome());
@@ -425,9 +449,58 @@ TEST_GROUP(TaskTransitions) {
         Comm::instance()->acks=0;
         Printer::instance()->idle=true;
         beforeVent=duringDelay=duringHome=nullptr;
+        *Logger::instance()=Logger{};
         for (int i=0;i<2;++i) { ports[i]=PressureRegulator{}; ports[i]._sensorPort=i; }
     }
 };
+
+TEST(TaskTransitions, HelloDuringReportCancelsExportAndKeepsFirstHandshake) {
+    CHECK(orch.receive(Orchestrator::CMD_GOODBYE));
+    orch.drainAckQueue();
+    duringDelay=interruptWait;
+    orch.closeSession();
+    CHECK(orch._sessionResetRequested);
+    LONGS_EQUAL(51,now);
+    orch.drainAckQueue();
+    LONGS_EQUAL(1,armAttempts);
+}
+
+TEST(TaskTransitions, SecondGoodbyeDuringReportSurvivesPriorClose) {
+    CHECK(orch.receive(Orchestrator::CMD_GOODBYE,123));
+    orch.drainAckQueue();
+    duringDelay=[] { CHECK(owner->receive(Orchestrator::CMD_GOODBYE,456)); };
+    orch.closeSession();
+    LONGS_EQUAL(123,orch.byeDone);
+    CHECK(orch._shutdownRequested);
+    LONGS_EQUAL(51,now);
+    orch.drainAckQueue();
+    orch.closeSession();
+    LONGS_EQUAL(456,orch.byeDone);
+    CHECK_FALSE(orch._shutdownRequested);
+}
+
+TEST(TaskTransitions, ClearDuringReportCancelsExportAndRemainsPending) {
+    CHECK(orch.receive(Orchestrator::CMD_GOODBYE));
+    orch.drainAckQueue();
+    duringDelay=[] { CHECK(owner->receive(Orchestrator::CMD_CLEAR)); };
+    orch.closeSession();
+    CHECK(orch._clearRequested);
+    CHECK_FALSE(orch._shutdownRequested);
+    LONGS_EQUAL(51,now);
+}
+
+TEST(TaskTransitions, MissingOrBusyDebugLoggerCannotHoldSessionOpen) {
+    Logger::instance()->connected=false;
+    CHECK_FALSE(PressureProbe::logReady(now));
+    Logger::instance()->connected=true;
+    LONGS_EQUAL(50,now);
+    CHECK_FALSE(PressureProbe::logReady(now));
+    LONGS_EQUAL(80,now);
+    Logger::instance()->idle=true;
+    CHECK(PressureProbe::logReady(now));
+    CHECK_FALSE(PressureProbe::logReady(now-1000u));
+    Logger::instance()->idle=false;
+}
 
 TEST(TaskTransitions, NoHelloAckWithoutWatchdogTask) {
     watchdogReady=false;
