@@ -35,38 +35,105 @@ resolved the historical M9B.4 verification hold on its tested revision.
 
 ### Before allocating bench time
 
-1. Rehearse [Water96 controls](application_restructuring.md#offline-water96-scenarios)
-   in Qt. Use the [tracked serial cases](../tools/qualification/hil/coverage.md#tracked-dispense-and-restart-tests)
-   for exact receipt boundaries and a fresh model to check saved progress.
-   Keep missing, contradictory or ambiguous delivery blocked. Preserve both
-   the original failure and any later recovery outcome.
-2. Match the [Pressure v5 evidence](hil_9s_tracked_resources.md#preceding-dry-evidence)
-   for C01–C04 and D01–D03 to its actual image and workload. Function
-   accepted with timing exceptions remains limited to that decision.
-   [D04](hil_10p_water_pilot.md) needs a fresh review before any staging.
-   Its source check still requires the `4853f71f` app tree and the firmware
-   tree at `3b7358cb` apart from the image. At `a7f0370a` the app differs in
-   53 files and the firmware guidance file differs. The helper Git blob
-   still matches. Later LC-001 sessions also intervened in the required
-   [D03 history](hil_10p_water_pilot.md#after-the-hil-10r-refusal).
-   Reconcile the exact current sources, recipe, helper, boot, journal and
-   recovery records. Keep admission closed pending review.
-3. For [D04 and D05](hil_10h_water_run_sheet.md) plan the normal Water head,
-   slot 1, 200 µL and shallow 384-well plate with calibrated geometry. Use the
-   separate v5 recorder and CP2102 for runtime measurements. Couple task
-   coverage and history traffic to the four allocations. Compare with F03
-   and F04 on Production using matched inputs. Production status cannot
-   establish task stack minima. Do not add live UART traffic for this review.
-4. Establish independent per-port switch, direction, step, travel and vent
-   observations for E. Review both extent fixtures and the two staged
-   profiles separately. Establish observable interruption boundaries and a
-   benign fault method for F05–F08 before scheduling them. Without these,
-   leave the physical claim open. A simulated reset supplies no live reset
-   authority. Agree the per-well reference, uncertainty and limits for G01
-   before printing. Reuse the uninterrupted run for G02 where observable.
-5. Keep [session close and owner disposition](#evidence-and-handoff) distinct
-   from [release qualification](release_process.md#release-test-coverage).
-   The final pairing, supported envelope and release decision remain open.
+Use this order for the **20 Bench cases**. These are proposed samples,
+not a session count or permission to run. Group compatible observations
+only within an admitted workload. Keep each required start, independent
+sample, recovery boundary and [acceptance gate](#acceptance-gates-for-the-matrix).
+
+**Do now, offline.** Bind B01–B14 to the selected pair and rehearse each
+new or changed action through refusal and recovery before admission (B14).
+Use [Water96 controls](application_restructuring.md#offline-water96-scenarios)
+and [tracked serial cases](../tools/qualification/hil/coverage.md#tracked-dispense-and-restart-tests)
+to distinguish a pending command, a saved credit and an unresolved delivery.
+Match [C01–C04 and D01–D03](hil_9s_tracked_resources.md#preceding-dry-evidence)
+by image, fixture and workload. Retain the failed reports, timing exceptions
+and limited functional decisions. Leave C05 deferred.
+
+1. **D04 · Resolve admission first.** The [four-well rehearsal and stage
+   checks](hil_10p_water_pilot.md) exist. Admission is closed. The source
+   check still requires the app at `4853f71f` and firmware at `3b7358cb` apart
+   from the image. At `a7f0370a` the app differed in 53 files and the firmware
+   guidance differed. The helper Git blob matched. Later LC-001 sessions
+   intervened in the required [same-boot D03 history](hil_10p_water_pilot.md#after-the-hil-10r-refusal).
+   Reconcile exact sources, recipe, helper, installation, boot, journal,
+   refusals and recoveries before proposing a new stage. Keep the historical
+   failures. A fresh review must resolve any mismatch.
+
+   Plan one [Water run](hil_10h_water_run_sheet.md) on the separate Pressure
+   v5 recorder with CP2102, normal head in slot 1, 200 µL and calibrated
+   shallow 384-well geometry. Record A1–D1 at ten pairs each, requested
+   20 Hz. Target Pause at B1, verify its credit and regulator activity
+   before C1, and return to slot 1. Capture five history lookups and verify
+   actual busy overlap without extra UART traffic. Update D05 across
+   later runs. Seek one measured exercise per uncovered required task or
+   fault path. Production status cannot establish spare stack.
+2. **E01–E04 · Dry staged returns.** Recheck B04–B06, D01 and the
+   staged failure decoder, including the earlier print stop at 451 starts.
+   Bind each staged build and fixture. Establish independent switch,
+   direction, step, travel and vent observations first. Use PressureLimitRefuel
+   for original geometry then reviewed PG14 extent, PressureLimitPrint for
+   original geometry then PG13. Each needs its own successful passive
+   predecessor immediately before one powered train on the same boot,
+   machine, revision and image. Verify actual origin, reversal, release,
+   recovery and three resumed pulses. Require each extent before the
+   software threshold with the peer quiet. Review E05 for a missing origin
+   or changed reduced path. Restore original geometry before Production.
+3. **F01–F02 · Inhibited Production.** Rebind the existing service suite
+   to the frozen image for one grant before powered Production work.
+   Retain separate [startup and
+   watchdog evidence](m9c6_watchdog_startup.md). Exercise one normal
+   [reconnect and Clear](../tools/qualification/app_mcu_suite.py), checking
+   fresh session, lost motion trust and synchronized idle counters. The busy
+   bounded WAIT → Pause → Clear needs its own guarded action and admission.
+4. **F03–F04 · Healthy Production comparison.** Develop and rehearse the
+   [matched Production run](hil_9s_tracked_resources.md) with a fresh plan
+   and D04 inputs. Keep normal preflight. Record four wells, one Pause and
+   explicit Resume, observed phase, independent edges and saved credits.
+   Time one idle and one busy lookup on 96 history records, plus repeat,
+   cancel and refresh. Keep the 2.5 s silence rule. For **G07** reuse the
+   load and timing method in a distinct camera exercise with one fresh and
+   one invalidated lookup under the same app load.
+5. **F05–F06 · Controlled interruption.** Require reviewed bounded actions,
+   independent edge capture and B07–B12 recovery checks. Budget separate
+   expendable attempts before first start and between valves, then two
+   independent 10-pair interruptions, one same-app and one fresh-app.
+   Seek six complete pairs with no seventh. Check hold, cancel, explicit
+   credit once and four remaining at unchanged calibration. A missed cut
+   ends that attempt. Keep uncertain wells blocked. Reserve the second
+   partial for G06 only if its loaded fixture and scope were agreed up front.
+6. **F07–F08 · Fault and recovery.** Leave open without a reviewed benign
+   trigger, observable stop and separate restart scope. On a dry sacrificial
+   fixture witness one affected trial per channel, one bounded stop and
+   explicit recovery per fault. Verify one retained warm reset and reconnect,
+   first-fault attribution, both regulator homes and no automatic restart.
+   Full-machine Home remains required before motion. Review each interruption
+   against its independent timeline and reopened incident exports (F09).
+7. **G01–G03 · Loaded Production.** Agree head, inert fluid, limits,
+   per-well reference and uncertainty before printing. The existing paused
+   launcher needs a separately admitted continuous path. Use one uninterrupted
+   representative plate (proposed 96 wells × 10 pairs). Compare deposition
+   independently of credits. Seek at least two natural automatic homes per
+   port within the approved cap, comparing adjacent wells. Leave missing
+   events open. Separately match low, working and high pressure segments
+   on each port against D02 where comparable. Retain drift and recovery.
+8. **G04–G06 · Calibration and continuation.** Extend the existing Qt
+   workflow with revision and export checks. Reconcile one physical selection
+   each for single, two-stock and fill designs, preserving untouched later
+   stock and checking an editable copy. Use a separate clean Stop After Well,
+   confirmed Clear, head exchange, review, cancellation then confirmation
+   and deliberate continuation. For G06 use an independent verified partial
+   and one new measurement. Reopen and reconcile both volume segments and
+   remaining budget. Use G08 for isolated copy checks. Apply G09 history
+   and export review across all G plates and F interruptions.
+
+**At each boundary** the agent prepares the exact preview, checks the
+candidate, limits and custody, and records results and restoration (H01).
+Ask the operator once per permitted scope for attendance, fixture, clearance
+and authority. Obtain fresh physical observations, decisions and any
+separately required grants when due. Preserve holds and original verdicts.
+Verify released image, SAFE, final Status and returned access after each
+session. Keep [owner disposition](#evidence-and-handoff) in H02 separate
+from [release qualification](release_process.md#release-test-coverage).
 
 ## Scope and evidence credit
 
