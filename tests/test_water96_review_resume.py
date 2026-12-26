@@ -7,39 +7,59 @@ import pytest
 from PySide6.QtCore import QObject
 from PySide6.QtWidgets import QDialog, QMessageBox
 
-import Machine_FreeRTOS as mfr
 from View import ExperimentDesignDialog
 from hil_rack import capture_rack, machine
 from rack_transfer_helpers import rack_app
 from test_array_positioning import launch_for_stock
 from test_authoritative_execution_load import _attach_test_rack
 from test_execution_dispense_recovery import _open
-from test_execution_two_stock_workflow import _reload
-from test_hil_rack_array import load_water, water96_serial_run
+from test_execution_two_stock_workflow import _files, _reload
+from test_hil_rack_array import load_water, start_water96_to_b6, water96_serial_run
 from test_regulator_motion_recovery import _outcome, machine as resumed_machine
 from test_regulator_motion_recovery import machine as review_machine
 from two_pass_helpers import _read_canceled_dispense
 from tests.fakes import FakeSerialMain
 from tests.fakes.fake_qt import drive_modal
 from tools.qualification.hil.array_observer import snapshot
+from tools.qualification.hil.tracked import expected_frame
 from tools.virtual_workflows.page_drivers import ArrayDriver
 
 
-def _interrupt(run):
-    run.controller.print_array(evap_plate_dock_confirmed=True)
-    while run.queue and run.queue[0].kwargs.get("well_id") != "B6":
-        run.retire()
-    cmd = run.queue[0]
-    assert cmd.command_type == "DISPENSE" and cmd.param1 == 5
+def _interrupt(run, *, advance):
+    cmd = start_water96_to_b6(run)
     assert cmd.command_number == run.last + 1
-    assert [credit[0] for credit, _ in run.credits] == [f"A{i}" for i in range(1, 7)]
     run.last = cmd.command_number
     if cmd.status == "Sent":
         run.board._on_queue_ack(run.last, {"ack_result": "accepted"})
     raw = _outcome(seq=run.last, requested=5, counts=(2,) * 4, reason=2)
-    _read_canceled_dispense(run, raw, run.last)
+    _read_canceled_dispense(run, raw, run.last, advance=advance)
     run.board._block_dispatch_for_disconnect()
     assert len(run.dispatches) == 7 and len(run.credits) == 6
+
+
+@pytest.mark.sil_lifecycle
+def test_reopen_before_verification_blocks_two_pairs(water96_serial_run, experiment_model_factory, tmp_path):
+    run = water96_serial_run
+    _interrupt(run, advance=False)
+    before = snapshot(run.experiment)
+    model, em = _open(experiment_model_factory, run.experiment)
+    _, checkpoint, progress = before.decode()
+    intent, = checkpoint.intents
+    result = intent.dispense.result
+    assert intent.well_id == "B6" and result.phase == "boundary"
+    assert result.print_completed == result.refuel_completed == 2
+    assert progress["B6"]["reagents"][intent.stock_id]["added_droplets"] == 0
+    info = em.get_execution_resume_eligibility()
+    assert info["status"] == "blocked_uncertain_checkpoint"
+    assert not info.get("review_dispense") and not info["can_resume_hardware"]
+    with pytest.raises(RuntimeError, match="uncertain"):
+        model.load_authoritative_execution_runtime()
+    with pytest.raises(RuntimeError, match="Reload the experiment"):
+        em.review_interrupted_dispense(lambda _: pytest.fail("Unverified pairs offered for approval"))
+    assert snapshot(em) == before
+    (tmp_path / "water96-hold-unverified.json").write_text(json.dumps(dict(
+        simulated=True, well=intent.well_id, observed_pairs=result.print_completed,
+        credits=len(run.credits), status=info["status"])))
 
 
 def _restart(model, board, stock, folder, request, session):
@@ -71,9 +91,9 @@ def _review(qapp, model, em, stock, test_profile, peer):
 
     try:
         assert editor.finish_btn.isEnabled()
-        before = snapshot(em)
+        before = _files(em)
         review(QMessageBox.Cancel)
-        assert snapshot(em) == before
+        assert _files(em) == before
         assert not peer.queue and not peer.wire.writes
         review(QMessageBox.Yes)
         assert editor.result() == QDialog.Accepted
@@ -103,7 +123,7 @@ def test_reviewed_water96_resume(water96_serial_run, review_machine, resumed_mac
                                 qapp, tmp_path, test_profile, request, rack_app, monkeypatch):
     first = water96_serial_run
     assert len({first.board, review_machine, resumed_machine}) == 3
-    _interrupt(first)
+    _interrupt(first, advance=True)
     model, em = _open(lambda: _attach_test_rack(experiment_model_factory()), first.experiment)
     _, stale = _open(experiment_model_factory, em)
     stock, = em.get_execution_plan_snapshot().stocks
@@ -152,13 +172,24 @@ def test_reviewed_water96_resume(water96_serial_run, review_machine, resumed_mac
     for (well, _, count), _ in first.credits:
         assert remaining.pop(well) == count
     remaining["B6"] -= review.added
-    assert {well: count for (well, stock_id, count), _ in run.credits if stock_id == sid} == remaining
+    # Replay each command independently. The fresh-pass verifier deliberately excludes reviewed plates.
+    prior = doc
+    sequence = 0
+    for frame, dispatch in run.tracked_dispatches():
+        _, before, _ = dispatch.before.decode()
+        assert before.progress_sha256 == prior.progress_sha256 and before.reviews == (review,)
+        pending, = before.intents
+        assert pending.stock_id == sid and pending.command_seq32 > sequence
+        sequence = pending.command_seq32
+        assert frame == expected_frame("DISPENSE", sequence, remaining.pop(pending.well_id), 20, 789)
+        assert dispatch.replay().observed.completion_credits == 1
+        _, prior, _ = dispatch.after.decode()
+    assert not remaining
     assert first.board.ser.writes == writes and not peer.wire.writes
-    frame, pending = run.dispatches[0]
-    intent, = pending.decode()[1].intents
+    _, initial = run.dispatches[0]
+    intent, = initial.decode()[1].intents
     assert (intent.well_id, intent.commanded_droplets, intent.baseline_added) == ("B6", 3, 2)
     assert intent.intent_id != review.intent.intent_id
-    assert frame == mfr.build_frame(mfr.CMD_MAP["DISPENSE"], intent.command_seq32, p1=3, p2=20, p3=789)
     _, reopened = _open(experiment_model_factory, em)
     plan, final, progress = snapshot(reopened).decode()
     assert plan.state.value == "completed" and not final.intents and final.reviews == (review,)
