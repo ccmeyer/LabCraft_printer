@@ -49,18 +49,23 @@ def _unexpected_dialog(widget):
     return f"Unexpected dialog {title}. {text}".rstrip()
 
 
-def install_pickup(app, components, setup, must_stop, record, *, calibration=False, printing=False):
+def install_pickup(app, components, setup, must_stop, record, *, calibration=False, printing=False, scenario=None):
     """The Pi owner installs this only after the attended fixture and Home gate."""
     _require(not printing or calibration, "Water96 printing requires an attended calibration")
+    if scenario is not None:
+        from .water96_scenario import Water96Scenario
+
+        _require(printing and components.controller.runtime_context.is_simulation is True
+                 and type(scenario) is Water96Scenario, "Water96 scenarios require a simulated print")
     # The Firmware tab can launch service workers outside this app's transport.
     components.view.speed_profiles_tab.setEnabled(False)
-    session = _Pickup(app, components, setup, must_stop, record, calibration, printing)
+    session = _Pickup(app, components, setup, must_stop, record, calibration, printing, scenario)
     session.timer.start(100)
     return session
 
 
 class _Pickup(QObject):
-    def __init__(self, app, components, setup, must_stop, record, calibration=False, printing=False):
+    def __init__(self, app, components, setup, must_stop, record, calibration=False, printing=False, scenario=None):
         super().__init__(components.view)
         self.app, self.view, self.setup = app, components.view, setup
         self.machine, self.controller = components.machine, components.controller
@@ -72,6 +77,7 @@ class _Pickup(QObject):
         self.must_stop, self.record = must_stop, record
         self.calibration = calibration
         self.printing = printing
+        self.scenario = scenario
         self.array = None
         self.imaging = False
         self.recovery = None
@@ -592,6 +598,8 @@ class _Pickup(QObject):
             prompt += ("Is the shallow 384-well plate ready, the evaporation plate seated "
                        "in the dock and the travel area clear? ")
             operation = "calibration, one 96-well print with Pause and Resume, then return"
+            if self.scenario is not None:
+                operation = "calibration, one simulated 96-well print, then return"
         yield from self.observe("Water96 · Check pickup",
                                 f"{prompt}OK starts {operation}. Cancel if uncertain.")
         yield from self.wait(lambda: self.withdrawn(True), "return readiness")

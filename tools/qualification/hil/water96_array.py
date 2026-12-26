@@ -1,15 +1,15 @@
-"""One Water96 print using the admitted window's Start and immediate Pause controls."""
+"""Drive one Water96 print through the admitted window's controls."""
 
 from contextlib import suppress
 import time
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QMessageBox, QProgressBar
 
 from PrintHeadPreflight import SETTINGS_MISMATCH_OVERRIDE_CODES
 from recovery_dialogs import PauseActionDialog
 from .water96_pickup import _require, _RESULT_TIMEOUT_S
-from .water96_replay import verified_complete, verified_pause
+from .water96_replay import verified_complete, verified_pause, verified_stop
 
 
 class Water96Array:
@@ -22,6 +22,8 @@ class Water96Array:
         self.pause_phase = None
         self.active = None
         self.paused_credits = None
+        self.stopping = False
+        self.stopped = None
 
     def dock_check(self):
         dock = self.s.controller.get_evap_plate_dock_check_context(request_kind="start")
@@ -35,8 +37,13 @@ class Water96Array:
         s = self.s
         s.inventory(True)
         state = s.controller.get_array_run_state()
-        _require(state in ("idle", "running") and not s.model.pause_watermark_reached
-                 and not s.model.pause_after_seq32, "Print interrupted or stop requested")
+        stop_pending = self.stopping and state == "stop_requested"
+        if stop_pending:
+            _require(s.simulation and not s.model.paused, "Unexpected Pause during Stop After Well")
+        else:
+            _require((state in ("idle", "running") or (self.stopping and state == "resume_ready"))
+                     and not s.model.pause_watermark_reached and not s.model.pause_after_seq32,
+                     "Print interrupted or stop requested")
         _require(self.active or state == "idle", "Print started before the Start control")
         if self.pause_phase:
             _require(state == "running", "Array stopped during Pause")
@@ -44,14 +51,14 @@ class Water96Array:
                 _require(s.model.paused and s.model.transport_paused, "Lost Water96 Pause")
             if self.pause_phase == "resuming":
                 _require(not s.model.paused, "Unexpected Pause during Resume")
-        else:
+        elif not stop_pending:
             _require(not s.model.paused and not s.model.transport_paused, "Unexpected print Pause")
         if self.active:
             current = s.experiment.get_execution_plan_snapshot()
             if current is not s.plan:
                 # Start reopens the same validated plan. Only a complete saved
                 # pass can subsequently replace it with a terminal revision.
-                if state == "running":
+                if state != "idle":
                     _require(current == self.active, "Water96 active plan changed")
                 else:
                     _require(current == verified_complete(s.experiment, self.active),
@@ -67,6 +74,9 @@ class Water96Array:
             if box.windowTitle() != "Print Array Paused Immediately" or question not in ("pause", "resume"):
                 return False
             button = box.keep_paused_button if question == "pause" else box.resume_button
+        elif (question == "resume_print" and box.windowTitle() == "Resume Print Array"
+              and box.standardButtons() == (QMessageBox.Yes | QMessageBox.No)):
+            button = box.button(QMessageBox.Yes)
         elif (question == (box.windowTitle(), box.text())
               and box.standardButtons() == (QMessageBox.Yes | QMessageBox.No)):
             button = box.button(QMessageBox.Yes)
@@ -89,6 +99,12 @@ class Water96Array:
                         # Keep processing serial callbacks in this modal; click at most once.
                         QTimer.singleShot(20, answer)
                         return
+                elif question == "resume_print":
+                    bar = box.findChild(QProgressBar)
+                    _require(bar and bar.maximum() == 96 and bar.value() == self.progress() == self.stopped[1]
+                             and self.stop_ready()
+                             and verified_stop(self.s.experiment, self.active, self.s.scenario.stop_after) == self.stopped,
+                             "Stopped Water96 progress changed")
                 elif question == self.dock[:2]:
                     _require(self.dock_check() == self.dock, "Evaporation plate dock check changed")
                     # The view repeats preflight between the two questions.
@@ -156,11 +172,11 @@ class Water96Array:
                  and progress["target_well_count"] == 96, "Water96 targets unavailable")
         return progress["completed_well_count"]
 
-    def midpoint(self):
-        _require(self.s.controller.get_array_run_state() == "running", "Water96 stopped before Pause")
-        return self.progress() >= 48
+    def reached(self, threshold, action="Pause"):
+        _require(self.s.controller.get_array_run_state() == "running", f"Water96 stopped before {action}")
+        return self.progress() >= threshold
 
-    def pause_once(self):
+    def pause_once(self, threshold):
         s = self.s
         s.check()
         _require(self.progress() < 96, "Missed Water96 Pause")
@@ -174,12 +190,12 @@ class Water96Array:
         s.view.statusBar().showMessage("Water96 paused. Checking saved well credits before Resume.")
         until = time.monotonic() + 1
         yield from s.wait(lambda: time.monotonic() >= until and self.held(), "settled Water96 Pause")
-        saved, count = verified_pause(s.experiment, self.active)
-        _require(self.progress() == count and 48 <= count < 96, "Paused credits disagree")
+        saved, count = verified_pause(s.experiment, self.active, threshold)
+        _require(self.progress() == count and threshold <= count < 96, "Paused credits disagree")
         # Each read can leave serial callbacks pending on the GUI thread.
         yield
         yield from s.wait(self.held, "Water96 credit check")
-        _require(verified_pause(s.experiment, self.active) == (saved, count), "Paused Water96 progress changed")
+        _require(verified_pause(s.experiment, self.active, threshold) == (saved, count), "Paused Water96 progress changed")
         self.paused_credits = count
         yield
         yield from s.wait(self.held, "Water96 Resume readiness")
@@ -192,6 +208,33 @@ class Water96Array:
         self.pause_phase = None
         s.view.statusBar().clearMessage()
         return count
+
+    def stop_ready(self):
+        s = self.s
+        _require(s.controller.get_array_run_state() in ("stop_requested", "resume_ready"),
+                 "Missed Water96 Stop After Well")
+        return (s.controller.get_array_run_state() == "resume_ready" and s.withdrawn(True)
+                and self.start.text() == "Resume Print" and self.start.isEnabled())
+
+    def stop_once(self, threshold):
+        s = self.s
+        _require(self.progress() < 96, "Missed Water96 Stop After Well")
+        self.stopping = True
+        s.click(self.start, "Stop After Well")
+        _require(s.controller.get_array_run_state() == "stop_requested"
+                 and self.start.text() == "Stop Pending" and not self.start.isEnabled(),
+                 "Water96 Stop After Well declined")
+        yield from s.wait(self.stop_ready, "settled Water96 Stop After Well")
+        self.stopped = verified_stop(s.experiment, self.active, threshold)
+        _require(self.progress() == self.stopped[1], "Stopped credits disagree")
+        yield
+        self.expected = ["resume_print"]
+        s.click(self.start, "Resume Print")
+        s.check()
+        _require(not self.expected and s.controller.get_array_run_state() == "running"
+                 and self.start.text() == "Stop After Well", "Water96 Resume Print declined")
+        self.stopping = False
+        return self.stopped[1]
 
     def run(self, evidence):
         s = self.s
@@ -222,8 +265,18 @@ class Water96Array:
         if not s.simulation and s.machine.pickup_start_rejected():
             yield from s.recover_rejected_start()
             return
-        yield from s.wait(self.midpoint, "first 48 Water96 credits")
-        count = yield from self.pause_once()
+        pauses = []
+        stop = None
+        for threshold in ((48,) if s.scenario is None else s.scenario.pauses):
+            _require(not pauses or pauses[-1]["actual"] < threshold, "Missed next Water96 Pause")
+            yield from s.wait(lambda: self.reached(threshold), f"first {threshold} Water96 credits")
+            count = yield from self.pause_once(threshold)
+            pauses.append({"requested": threshold, "actual": count})
+        if s.scenario is not None and s.scenario.stop_after is not None:
+            threshold = s.scenario.stop_after
+            yield from s.wait(lambda: self.reached(threshold, "Stop After Well"), f"first {threshold} Water96 credits")
+            count = yield from self.stop_once(threshold)
+            stop = {"requested": threshold, "actual": count}
         yield from s.wait(lambda: s.controller.get_array_run_state() == "idle" and s.withdrawn(True),
                           "Water96 array completion")
         _require(s.plan.state.value == "completed" and self.progress() == 96, "Incomplete Water96 array")
@@ -236,4 +289,7 @@ class Water96Array:
             yield from s.wait(lambda: s.withdrawn(True), "post-print idle")
             s.machine.end_pickup_array()
             yield from s.wait(s.must_stop.verify_array, "saved Water96 trace")
-        s.record("printed", **evidence, paused_credits=count)
+        if s.scenario is None:
+            s.record("printed", **evidence, paused_credits=pauses[0]["actual"])
+        else:
+            s.record("printed", **evidence, pauses=pauses, stop_after=stop, final_credits=self.progress())

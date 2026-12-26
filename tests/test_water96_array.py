@@ -1,5 +1,6 @@
 """An attended Water96 pass through the window on the isolated simulator."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,7 @@ from tools.qualification.hil import water96_array
 from tools.qualification.hil.array_observer import snapshot
 from tools.qualification.hil.water96_design import install_water96
 from tools.qualification.hil.water96_pickup import install_pickup
+from tools.qualification.hil.water96_scenario import Water96Scenario, verify_scenario, well_threshold
 
 
 def _guard_array(monkeypatch, actions):
@@ -87,6 +89,14 @@ def _guard_array(monkeypatch, actions):
     monkeypatch.setattr(water96_array.Water96Array, "run", guarded)
 
 
+@pytest.mark.parametrize("simulated,printing", [(False, True), (True, False)])
+def test_scenario_requires_simulated_print_before_touching_view(simulated, printing):
+    ctx = SimpleNamespace(controller=SimpleNamespace(runtime_context=SimpleNamespace(is_simulation=simulated)))
+    with pytest.raises(RuntimeError, match="simulated print"):
+        install_pickup(None, ctx, None, None, None, calibration=True, printing=printing,
+                       scenario=Water96Scenario())
+
+
 def test_array_requires_calibration():
     with pytest.raises(RuntimeError, match="requires an attended calibration"):
         install_pickup(None, None, None, None, None, printing=True)
@@ -94,8 +104,16 @@ def test_array_requires_calibration():
 
 @pytest.mark.sil_lifecycle
 @pytest.mark.parametrize("rack_app", [10.0], indirect=True, ids=["qt"])
-@pytest.mark.parametrize("fault", [None, "guarded", "operator pause", "changed dock", "changed credit"])
-def test_attended_water96_pass(rack_app, qtbot, experiment_model_factory, monkeypatch, fault):
+@pytest.mark.parametrize("fault,scenario", [
+    pytest.param(None, Water96Scenario(stop_after=24), id="stop"),
+    pytest.param("changed stop", Water96Scenario(stop_after=24), id="unstable-stop"),
+    pytest.param(None, Water96Scenario(), id="uninterrupted"),
+    pytest.param(None, Water96Scenario((well_threshold("B3"),)), id="selected"),
+    pytest.param(None, Water96Scenario((16, 52, 80)), id="multiple"),
+    *(pytest.param(fault, None, id=str(fault))
+      for fault in (None, "guarded", "operator pause", "changed dock", "changed credit")),
+])
+def test_attended_water96_pass(rack_app, qtbot, experiment_model_factory, monkeypatch, fault, scenario, tmp_path):
     ctx, controls, errors = rack_app
     controls.disconnect()
     app, view, model = ctx.app, ctx.view, ctx.model
@@ -127,18 +145,25 @@ def test_attended_water96_pass(rack_app, qtbot, experiment_model_factory, monkey
         monkeypatch.setattr(machine, "resume_commands", delayed("resume", machine.resume_commands, 132))
 
         _guard_array(monkeypatch, actions)
-    elif fault == "changed credit":
-        verify = water96_array.verified_pause
+    elif fault in ("changed credit", "changed stop"):
+        method = "verified_stop" if fault == "changed stop" else "verified_pause"
+        verify = getattr(water96_array, method)
 
         def changed(*args):
             data, count = verify(*args)
             actions.append(count)
             return data, count if len(actions) == 1 else count + 1
 
-        monkeypatch.setattr(water96_array, "verified_pause", changed)
+        monkeypatch.setattr(water96_array, method, changed)
     for button in (view.coordinates_box.home_button, start, pause,
                    view.rack_box.slot_widgets[0][2], view.coordinates_box.location_buttons["home"]):
         button.pressed.connect(lambda b=button: controls_pressed.append(b.text()))
+
+    def before_resume():
+        if start.text() == "Resume Print":
+            saved.append(snapshot(model.experiment_model))
+
+    start.pressed.connect(before_resume)
 
     def observe(event):
         if event["event"] == "executing" and event["command_type"] in DISPENSE_COMMAND_TYPES:
@@ -182,7 +207,8 @@ def test_attended_water96_pass(rack_app, qtbot, experiment_model_factory, monkey
     timer.timeout.connect(operator)
     timer.start(20)
     try:
-        session = install_pickup(app, ctx, setup, lambda: False, record, calibration=True, printing=True)
+        session = install_pickup(app, ctx, setup, lambda: False, record, calibration=True, printing=True,
+                                 scenario=scenario)
         qtbot.waitUntil(lambda: not session.timer.isActive(), timeout=60000)
     finally:
         timer.stop()
@@ -195,7 +221,13 @@ def test_attended_water96_pass(rack_app, qtbot, experiment_model_factory, monkey
                            "resume", "busy", "resume requested", "resume applied", "end", "verify", "verify"]
     elif fault:
         assert "failed" in records and "printed" not in records and not closed, stages[-1]
-        assert not saved and model.rack_model.gripper_printer_head and "Unload" not in controls_pressed
+        assert model.rack_model.gripper_printer_head and "Unload" not in controls_pressed
+        if fault == "changed stop":
+            assert ctrl.get_array_run_state() == "resume_ready" and len(actions) == 2
+            assert "Stopped Water96 progress changed" in records["failed"]["reason"]
+            assert saved == [snapshot(model.experiment_model)]
+            return
+        assert not saved
         if fault in ("operator pause", "changed credit"):
             assert motions and model.machine_model.paused and machine.state.transport_paused
             assert controls_pressed[-1] == "Pause" and "Paused" in records["failed"]["reason"]
@@ -207,17 +239,38 @@ def test_attended_water96_pass(rack_app, qtbot, experiment_model_factory, monkey
     assert [s for s, _ in stages] == [
         "homed", "prepared", "pickup_requested", "held", "calibrated", "printed", "returned", "parked", "complete",
     ], stages[-1]
+    requested = (48,) if scenario is None else scenario.pauses
+    interruptions = ["Pause", "Paused\nActions…"] * len(requested)
+    if scenario and scenario.stop_after:
+        interruptions = ["Stop After Well", "Resume Print"]
     assert controls_pressed == [
-        "Home Motors", "Confirm", "Load", "Start Array", "Pause", "Paused\nActions…", "Unload", "Home Position",
+        "Home Motors", "Confirm", "Load", "Start Array", *interruptions, "Unload", "Home Position",
     ]
     assert len(observations) == 2 and closed == [True] and not model.machine_model.is_connected()
     assert model.rack_model.gripper_printer_head is None and model.rack_model.slots[0].printer_head
-    assert records["printed"] == dict(records["prepared"], paused_credits=records["printed"]["paused_credits"])
-    assert 48 <= records["printed"]["paused_credits"] < 96
+    printed = records["printed"]
+    if scenario is None:
+        assert printed == dict(records["prepared"], paused_credits=printed["paused_credits"])
+        counts = [printed["paused_credits"]]
+    else:
+        assert printed["final_credits"] == 96
+        assert [p["requested"] for p in printed["pauses"]] == list(requested)
+        counts = [p["actual"] for p in printed["pauses"]]
+        if scenario.stop_after:
+            assert printed["stop_after"]["requested"] == scenario.stop_after
+            assert scenario.stop_after <= printed["stop_after"]["actual"] < 96
+            counts.append(printed["stop_after"]["actual"])
+            assert not saved[0].decode()[1].intents
+        else:
+            assert printed["stop_after"] is None
+        verify_scenario(scenario, printed, model.experiment_model.experiment_dir_path)
+        (tmp_path / "water96-scenario.json").write_text(json.dumps(printed), encoding="utf-8")
+    assert all(threshold <= actual < 96 for threshold, actual in zip(requested, counts))
     assert len(motions) == len({cmd.kwargs["well_id"] for cmd in motions}) == 96
     assert all(cmd.status == "Completed" and cmd.param1 == records["calibrated"]["drops_per_well"] for cmd in motions)
-    assert len(saved) == 2
-    for data, state, count in zip(saved, ("active", "completed"), (records["printed"]["paused_credits"], 96)):
+    assert len(saved) == len(counts) + 1
+    for data, count in zip(saved, [*counts, 96]):
+        state = "completed" if count == 96 else "active"
         plan, checkpoint, progress = data.decode()
         assert plan.state.value == state and not checkpoint.reviews
         credits = {cmd.kwargs["well_id"]: cmd.param1 for cmd in motions[:count]}
