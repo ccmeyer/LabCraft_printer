@@ -107,11 +107,16 @@ def test_water96_active_pause(water96_serial_run, rack_app, tmp_path, request, m
     evidence = tmp_path / "active-pause.json"
     if stop:
         run.drain()
+        state = run.controller.get_array_run_state()
+        clear = run.controller.get_queue_clear_state()["state"]
+        assert state == "resume_ready" and clear == "idle"
+        assert not run.controller._soft_stop_clear_uncertain
         assert run.position == PARK
         assert len(run.dispatches) == len(run.credits) == 7
         _, reopened = _open(experiment_model_factory, run.experiment)
         assert verified_stop(reopened, active, 7)[1] == 7
-        evidence.write_text(json.dumps(dict(simulated=True, **held, stopped_credits=len(run.credits))))
+        evidence.write_text(json.dumps(dict(simulated=True, **held, stopped_credits=len(run.credits),
+                                            array_state=state, queue_clear=clear)))
         return
     while run.queue:
         run.retire()
