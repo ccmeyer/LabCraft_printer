@@ -20,6 +20,7 @@ from tools.operator_print_status import recent_observation
 
 SESSION_ENV = "LABCRAFT_OPERATOR_PRINT_SESSION"
 SCOPE_ENV = "LABCRAFT_WATER96_ACTION"
+DIAGNOSTICS_ENV = "LABCRAFT_ARRAY_DIAGNOSTICS"
 WATER_TRACE = "water96.jsonl"
 TELEMETRY = "telemetry.jsonl"
 CHECKOUT = Path(contract.PRINT_CHECKOUT)
@@ -48,20 +49,30 @@ def geometry(root, released=RELEASE_STORE):
     return result
 
 
-def register(db, session, token, pid, authorization, action="attended-print"):
+def _app_token(action, token, array_diagnostics):
+    return hil.hil_digest([action, token] if array_diagnostics is None else [action, token, array_diagnostics])
+
+
+def _check_mode(action, mode):
+    allowed = ("passive", "checkpoints") if action == "attended-array" else (None,)
+    if mode not in allowed:
+        raise ValueError("Invalid Water96 array diagnostic scope")
+
+
+def register(db, session, token, pid, authorization, action="attended-print", array_diagnostics=None):
     with db:
         db.execute("""CREATE TABLE IF NOT EXISTS operator_print_apps (
             session TEXT PRIMARY KEY, token TEXT NOT NULL, owner INTEGER NOT NULL,
             child INTEGER NOT NULL, authorization TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0)""")
         db.execute("INSERT INTO operator_print_apps(session,token,owner,child,authorization) VALUES(?,?,?,?,?)",
-                   (session, hil.hil_digest([action, token]), os.getpid(), pid, digest(authorization)))
+                   (session, _app_token(action, token, array_diagnostics), os.getpid(), pid, digest(authorization)))
         if action in ("attended-pickup", "attended-calibration", "attended-array"):
             db.execute("""CREATE TABLE IF NOT EXISTS operator_pickup_v1 (
                 session TEXT PRIMARY KEY, steps TEXT NOT NULL)""")
             db.execute("INSERT INTO operator_pickup_v1 VALUES(?, '[]')", (session,))
 
 
-def claim(db, session, token, pid, parent, authorization, action="attended-print"):
+def claim(db, session, token, pid, parent, authorization, action="attended-print", array_diagnostics=None):
     # Do not consume another child's permit. Serialize claim with close/revocation.
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -69,7 +80,7 @@ def claim(db, session, token, pid, parent, authorization, action="attended-print
         changed = db.execute("""UPDATE operator_print_apps SET claimed=1 WHERE session=? AND token=?
             AND owner=? AND child=? AND authorization=? AND claimed=0 AND EXISTS (
               SELECT 1 FROM sessions WHERE id=? AND state='open' AND close_requested=0
-                AND boot=? AND expires>? )""", (session, hil.hil_digest([action, token]), parent, pid,
+                AND boot=? AND expires>? )""", (session, _app_token(action, token, array_diagnostics), parent, pid,
                 digest(authorization), session, hil.hil_boot_id(), now + 600))
         if changed.rowcount != 1:
             raise hil.HilMachineBusy("Operator app permit missing, expired or spent")
@@ -224,6 +235,8 @@ def admit_app(checkout):
             raise ValueError("Local session owner unavailable")
         session = os.environ.pop(SESSION_ENV)
         action = os.environ.pop(SCOPE_ENV)
+        mode = os.environ.pop(DIAGNOSTICS_ENV, None)
+        _check_mode(action, mode)
         if action not in contract.WATER96_ACTIONS:
             raise ValueError("Unknown Water96 action")
         auth = Path(os.environ["LABCRAFT_DEVELOPMENT_HARDWARE_AUTHORIZATION"])
@@ -249,7 +262,7 @@ def admit_app(checkout):
         calibration = printing or action == "attended-calibration"
         pickup = calibration or action == "attended-pickup"
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as db:
-            cutoff = claim(db, session, token, os.getpid(), parent, auth, action)
+            cutoff = claim(db, session, token, os.getpid(), parent, auth, action, mode)
             if pickup:
                 binding, = db.execute("SELECT binding FROM sessions WHERE id=?", (session,)).fetchone()
 
@@ -260,10 +273,11 @@ def admit_app(checkout):
         must_stop.trace_path = auth.parent / WATER_TRACE
         must_stop.telemetry_session = session
         must_stop.telemetry_image = payload["firmware_artifact_sha256"]
+        must_stop.array_diagnostics = mode
         if pickup:
             journal = db_path.stat()
             expected = (binding, hil.hil_boot_id(), cutoff + 600, parent, os.getpid(),
-                        hil.hil_digest([action, token]), digest(auth))
+                        _app_token(action, token, mode), digest(auth))
 
             def dispatch_guard(app):
                 # A gripper confirmation can resume synchronously before the owner polls CloseOf.
@@ -531,13 +545,14 @@ def watch_app_session(app, components, must_stop):
         # Only an admitted app owns this path. The diagnostic stream has no
         # authority over the command guard, the required trace or recovery.
         try:
+            from tools.qualification.hil.diagnostic_snapshots import ARRAY_STAGES
             from tools.qualification.hil.telemetry_capture import attach_telemetry
             performance_path = must_stop.trace_path.with_name(TELEMETRY)
             if performance_path.exists() or performance_path.is_symlink():
                 raise FileExistsError(TELEMETRY)
             telemetry = attach_telemetry(components.machine, performance_path.with_suffix(".partial"),
                                          must_stop.telemetry_session, image=getattr(must_stop, "telemetry_image", None),
-                                         expired=must_stop)
+                                         expired=must_stop, array_diagnostics=getattr(must_stop, "array_diagnostics", None))
         except Exception as exc:
             telemetry = None
             with suppress(OSError, ValueError):
@@ -577,8 +592,8 @@ def watch_app_session(app, components, must_stop):
                 if telemetry is not None:
                     with suppress(Exception):
                         telemetry.record("stage", {"stage": stage})
-                        if (not interrupted
-                                and stage in ("homed", "prepared", "held", "calibrated", "printed", "returned", "parked")):
+                        if (not interrupted and stage in ARRAY_STAGES
+                                and getattr(must_stop, "array_diagnostics", None) != "passive"):
                             telemetry.checkpoint(stage)
 
             install_pickup(app, components, setup, must_stop, record, **scope)
@@ -759,6 +774,8 @@ def launch(owner, request, config, state, folder):
     root = Path(config["development_machine_data_root"])
     repo = Path(request["development_repo"])
     action = request["action"]
+    mode = request.get("array_diagnostics")
+    _check_mode(action, mode)
     printing = action == "attended-array"
     calibration = printing or action == "attended-calibration"
     if (repo != CHECKOUT or config["development_store_id"] != PRINT_STORE or action not in contract.WATER96_ACTIONS
@@ -788,6 +805,9 @@ def launch(owner, request, config, state, folder):
     env = dict(os.environ, **desktop_environment(), PYTHONDONTWRITEBYTECODE="1")
     env[SESSION_ENV] = owner.id
     env[SCOPE_ENV] = action
+    env.pop(DIAGNOSTICS_ENV, None)
+    if mode is not None:
+        env[DIAGNOSTICS_ENV] = mode
     env.pop("LABCRAFT_DFU_PERMIT", None)
     log_path = folder / "app.log"
     with log_path.open("xb") as log:
@@ -795,7 +815,7 @@ def launch(owner, request, config, state, folder):
                                  stderr=subprocess.STDOUT, start_new_session=True)
         try:
             token = secrets.token_hex(32)
-            register(owner.conn, owner.id, token, child.pid, auth, action)
+            register(owner.conn, owner.id, token, child.pid, auth, action, mode)
             with child.stdin:
                 child.stdin.write(token.encode("ascii") + b"\n")
             while child.poll() is None:

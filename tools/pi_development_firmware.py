@@ -121,6 +121,7 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def local_pilot_images(commits, tag, head, *, single_candidate=False, pressure_freshness=False, production_service=False,
+                       production_action=None,
                        pressure_trains=None, reduced_home=False, staged_home=None, inhibited_pair=False, c01=False, c02=False, app_scope=None):
     if inhibited_pair or c01 or c02 or app_scope:
         pilot_contract.check_inhibited_source(REPO_ROOT, head, _git_text, _git_bytes, c01=c01, c02=c02, app_scope=app_scope)
@@ -131,10 +132,15 @@ def local_pilot_images(commits, tag, head, *, single_candidate=False, pressure_f
                 or _git_text(REPO_ROOT, "diff", "--name-only", revision, head, "--", *pilot_contract.PILOT_SAFE_SOURCES)):
             raise FirmwareWorkflowError("Candidate must be in the synced history with the reviewed SAFE handlers")
         return _git_bytes(REPO_ROOT, f"{revision}:{ARTIFACT_RELATIVE_PATH}")
-    return pilot_contract.pilot_images(commits, read, _git_bytes(REPO_ROOT, f"{tag}:{ARTIFACT_RELATIVE_PATH}"),
+    plan = pilot_contract.pilot_images(commits, read, _git_bytes(REPO_ROOT, f"{tag}:{ARTIFACT_RELATIVE_PATH}"),
+                                       production_action=production_action,
                                        single_candidate=single_candidate or pressure_freshness, production_service=production_service,
                                        pressure_trains=pressure_trains, reduced_home=reduced_home, staged_home=staged_home,
                                        inhibited_pair=inhibited_pair, c01=c01, c02=c02, app_scope=app_scope)
+    if (plan[0]["sha256"] == pilot_contract.M56_IMAGE and
+            (tag != "v1.3.1" or _git_text(REPO_ROOT, "rev-parse", f"{tag}^{{commit}}") != pilot_contract.INHIBITED_TAG_COMMIT)):
+        raise FirmwareWorkflowError("M56 requires the pinned v1.3.1 restoration commit")
+    return plan
 
 
 def collect_local_artifact_provenance(
@@ -482,6 +488,7 @@ def prepare_pilot(request, production, development, session, released_bytes):
             raise ValueError("Candidate is outside the synced pilot history")
         return git_bytes(development, f'{revision}:{request["artifact_relative_path"]}')
     if pilot_images(commits, read_candidate, released_bytes,
+                    production_action=production_action(request),
                     single_candidate=bool(app_scope or "c02" in request or request.get("pressure_freshness_id") or request.get("attended_2104_id") or
                                           request.get("attended_2002_id") or request.get("attended_2019_id") or request["action"] in WATER96_ACTIONS or
                                           request.get("attended_regulators_id") or request["action"] in APP_PRESSURE or idle_session_id(request)),
@@ -756,7 +763,8 @@ def check_interrupted_parent(request, parent):
     if archived:
         hil_check_start_files(prior)
     old = json.loads(saved.read_bytes())
-    if (hil_digest(session_grant(old)) != parent["request_digest"]
+    if (hil_digest(session_grant(old, replay_array=True)) != parent["request_digest"]
+            or original["stages"][0]["artifact_sha256"] != old["development_artifact_sha256"]
             or old["windows_transaction_id"] != request["recovery_of"] or old["action"] != "attended-array"
             or any(old[k] != request[k] for k in (
                 "expected_commit", "expected_production_head", "expected_production_branch", "development_repo",
@@ -1313,6 +1321,8 @@ def execute_firmware(request, owner):
                     pilot_live_stamp(prior_raw, pilot_build_stamp(artifact.read_bytes()))
                     # Retain the independent pre-app witness even on an interrupted print.
                     result.update(mcu_boot_count=boot, prior_run_id=prior_raw["run_id"])
+                    if printing:
+                        result["array_diagnostics"] = request["array_diagnostics"]
                     folder = session / "operator-print"
                     folder.mkdir(exist_ok=False)
                     result["app_log_path"] = str(folder / "app.log")
@@ -1688,7 +1698,16 @@ def execute_firmware(request, owner):
     return report
 
 
-def session_grant(request):
+def session_grant(request, *, replay_array=False):
+    if request["action"] == "attended-array":
+        if request.get("array_diagnostics") not in ("passive", "checkpoints") and not (
+                replay_array and "array_diagnostics" not in request
+                and request.get("development_artifact_sha256") == LEGACY_PRINT_IMAGE):
+            raise ValueError("Missing or unknown array diagnostic mode")
+    elif "array_diagnostics" in request:
+        raise ValueError("Array diagnostics require an attended array")
+    check_production_binding(request, request.get("development_artifact_sha256"),
+                             request.get("released_tag_commit"), request.get("released_artifact_sha256"))
     if "rack_inspection" in request:
         if (not request["rack_inspection"] or request["action"] != "restore-released"
                 or request.get("motion_recovery") is not True or request.get("attended_confirmation") != ARRAY_RECOVERY
@@ -1724,7 +1743,8 @@ def session_grant(request):
         raise ValueError("Regulator recovery requires the exact reviewed Pressure image")
     if request["action"] in WATER96_ACTIONS:
         check_print_binding(request, request.get("development_artifact_sha256"),
-                            request.get("released_tag_commit"), request.get("released_artifact_sha256"))
+                            request.get("released_tag_commit"), request.get("released_artifact_sha256"),
+                            replay_array=replay_array)
     service = request.get("production_service_id")
     if service is not None and (request.get("app_mcu_id") is not None or
             not service_image_allowed(request.get("development_artifact_sha256"), inhibited_pair="inhibited_pair" in request,
@@ -2471,6 +2491,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "the local app commit, fixture binding path and firmware images.")
     parser.add_argument("--attended-pickup-id", help="Single-use Water96 slot 1 pickup and return without dispensing.")
     parser.add_argument("--attended-calibration-id", help="One Water96 slot 1 pickup with 200 uL, calibration, return and park. No array.")
+    parser.add_argument("--array-diagnostics", choices=("passive", "checkpoints"),
+                        help="Record shutdown metrics only or also request connected snapshots (array default)")
     parser.add_argument("--attended-array-id", help="One Water96 slot 1 pickup with 200 uL, imager calibration, "
                         "one 96-well array with Pause and Resume, return and park.")
     parser.add_argument("--attended-startup-id", help="Single-use app pressure startup and dry vacuum session")
@@ -2532,6 +2554,7 @@ def interrupted_array_inspection(args, parent, recovery, receipt):
             or not re.fullmatch("[0-9a-f]{64}", parent["motion_grant_sha256"])
             or hil.hil_report_sha256(remote) != remote["report_sha256"]
             or remote["stages"][0]["source_commit"] != development["commit"]
+            or remote["stages"][0]["artifact_sha256"] != development["sha256"]
             or not re.fullmatch("[0-9a-f]{40}", development["commit"])
             or _sha256_bytes(_git_bytes(REPO_ROOT, f'{development["commit"]}:{ARTIFACT_RELATIVE_PATH}')) != development["sha256"]
             or collect_local_artifact_provenance(REPO_ROOT, head=_git_text(REPO_ROOT, "rev-parse", "HEAD"),
@@ -2596,6 +2619,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.released_tag = DEFAULT_RELEASED_TAG
     try:
         recovery_parent = None
+        if printing:
+            args.array_diagnostics = args.array_diagnostics or "checkpoints"
+        elif args.array_diagnostics is not None:
+            raise FirmwareWorkflowError("Array diagnostics require an attended array")
         inspection = None
         if args.rack_inspection is not None and not args.recovery_of:
             raise FirmwareWorkflowError("Rack inspection requires the original interrupted array report")
@@ -2754,6 +2781,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if pilot:
             try:
                 plan = local_pilot_images(args.candidate_commit, args.released_tag, _git_text(REPO_ROOT, "rev-parse", "HEAD"),
+                                          production_action=pilot_contract.production_action(vars(args)),
                                           single_candidate=bool(args.pressure_freshness_id or attended or idle_id),
                                           production_service=bool(args.production_service_id),
                                           inhibited_pair=args.inhibited_pair_state is not None, c01=c01, c02=c02, app_scope=app_scope,
@@ -2813,7 +2841,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.action, plan[0]["sha256"], production_service=bool(args.production_service_id))
             print(json.dumps({"action": args.action, "sequence": sequence,
                               "candidate_waits_for_idle_status": profile["candidate_waits_for_idle_status"],
-                              **({"on_imager_timeout": [
+                              **({"array_diagnostics": args.array_diagnostics, "on_imager_timeout": [
                                   "fail the array without retrying the trigger",
                                   "verify camera and profile shutdown and both regulators off",
                                   "confirm grip and clearance before Unload",
@@ -2932,6 +2960,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
 
     report = build_local_report()
+    if printing:
+        report["array_diagnostics"] = args.array_diagnostics
     if inspection:
         report["transaction_id"] = inspection["recovery"]
     if attended:
@@ -2993,6 +3023,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 REPO_ROOT, head=str(local["head"]), released_tag=args.released_tag
             )
             report["artifact_provenance"] = provenance
+            pilot_contract.check_production_binding(vars(args), provenance["development"]["sha256"],
+                                                    provenance["released"]["tag_commit"], provenance["released"]["sha256"])
             if (args.action != "restore-released" and initial_state is None
                     and pilot_contract.reserved_pair_image(provenance["development"]["sha256"])):
                 raise FirmwareWorkflowError(pilot_contract.reserved_message(provenance["development"]["sha256"]))
@@ -3000,6 +3032,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if pre_remote["development_machine_data"]["selected"]["machine_uuid"] != args.pilot_machine_uuid:
                     raise FirmwareWorkflowError("Pi machine UUID differs from the operator grant")
                 report["pilot_candidates"] = local_pilot_images(args.candidate_commit, args.released_tag, str(local["head"]),
+                    production_action=pilot_contract.production_action(vars(args)),
                     single_candidate=bool(args.pressure_freshness_id or attended or idle_id),
                     production_service=bool(args.production_service_id),
                     inhibited_pair=args.inhibited_pair_state is not None, c01=c01, c02=c02, app_scope=app_scope,
@@ -3055,6 +3088,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         if pilot:
             request.update(pilot_candidates=report["pilot_candidates"], pilot_expires_utc=args.pilot_expires_utc)
+            if printing:
+                request["array_diagnostics"] = args.array_diagnostics
             if args.action in pilot_contract.APP_PRESSURE:
                 request["hil_pressure"] = report["hil_pressure"]
             if attended:
@@ -3219,6 +3254,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     or (calibration and not trial.get("experiment"))):
                 raise FirmwareWorkflowError(f"Missing {water96_key} verdict")
             if printing:
+                if trial.get("array_diagnostics") != args.array_diagnostics:
+                    raise FirmwareWorkflowError("Water96 array diagnostic grant mismatch")
                 pilot_contract.check_array_receipt(trial)
             else:
                 pilot_contract.check_pickup(trial.get("steps"), calibration=calibration)
@@ -3235,7 +3272,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"{label} session: {report['status'].upper()}")
             print(f"App result: {trial.get('status', 'not started')}")
             if "performance" in remote_result:
-                print(f"Telemetry coverage: {remote_result['performance'].get('coverage', 'unknown')}")
+                performance = remote_result["performance"]
+                print(f"Telemetry coverage: {performance.get('coverage', 'unknown')}")
+                if printing:
+                    print(f"Array diagnostics: {args.array_diagnostics}")
+                    print(f"MCU shutdown evidence: {performance.get('mcu', {}).get('coverage', 'unavailable')}")
+                    if args.array_diagnostics == "checkpoints":
+                        snapshots = performance.get("diagnostics", {})
+                        print(f"Connected snapshots: {snapshots.get('coverage', 'unavailable')} "
+                              f"({len(snapshots.get('stages', []))} stages recorded)")
             if trial.get("error"):
                 print(f"App detail: {trial['error']}")
             diagnostic = trial.get("diagnostic") or {}

@@ -47,7 +47,18 @@ def main():
     v5 = modes.add_parser("replay-v5")
     v5.add_argument("case", choices=ORDER)
     v5.add_argument("folder", type=Path)
+    pair = modes.add_parser("compare-water96", help="Compare two saved M56 Windows roundtrip.json files")
+    pair.add_argument("baseline", type=Path)
+    pair.add_argument("checkpoints", type=Path)
     args = parser.parse_args()
+    if args.mode == "compare-water96":
+        from .water96_overhead import compare
+        try:
+            comparison = compare(args.baseline, args.checkpoints)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError) as exc:
+            parser.error(f"Water96 comparison unavailable: {exc}")
+        print(json.dumps(comparison, indent=2, allow_nan=False))
+        return 0
     if args.mode == "replay-telemetry":
         from .telemetry_report import MAX_BYTES, _unique, _reject_constant, summarize
         if not args.trace.is_file():

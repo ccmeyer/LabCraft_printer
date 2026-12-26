@@ -15,10 +15,10 @@ RUN = 0x80000000
 PORT = SimpleNamespace(system_device="/dev/ttyUSB1", vid_pid="10c4:ea60")
 
 
-def snapshot(seq, count=1, *, mode="full", origin=0, start=0, spare=120):
+def snapshot(seq, count=1, *, mode="full", origin=0, start=0, spare=120, trains=1, elapsed=None):
     tasks = sorted(TASKS) if mode == "full" else []
     lines = [
-        f"begin v=1 id={RUN} generation=2 boot=75 mode={mode} ms={count*100} "
+        f"begin v=1 id={RUN} generation=2 boot=75 mode={mode} ms={count*100 if elapsed is None else elapsed} "
         f"window={origin} since={start*100} flags=0",
         f"memory heap=15000 minimum=14000 tasks={len(tasks)} copy_us=2 scan_us={5 if tasks else 0}",
     ]
@@ -32,8 +32,10 @@ def snapshot(seq, count=1, *, mode="full", origin=0, start=0, spare=120):
             if k in ("statusTx", "statusGap"):
                 return max(0, 2 * min(6, v) - int(k == "statusGap"))
             if k.startswith("pulse"):
-                return max(0, v-1)
-            return 2*v-1 if k == "phase" and v else v
+                return max(0, v-trains)
+            if k in ("dispatch", "ackwait"):
+                return min(v, 99)
+            return 2*v-trains if k == "phase" and v else v
         high = {"phase": 25000, "pulseP": 50000, "pulseR": 50000}.get(k, 3)
         lines.append(f"{k} n={n(count)},{n(count)-n(start)} max_us={high if n(count) else 0}")
     lines.extend(f"stack {name} words={spare}" for name in tasks)

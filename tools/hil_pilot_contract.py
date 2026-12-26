@@ -313,6 +313,14 @@ def production_action(request):
     return None
 
 
+def check_production_binding(request, image, release_commit, release_image):
+    if image != M56_IMAGE or request["action"] == "restore-released":
+        return
+    if (not production_action(request) or request.get("released_tag") != "v1.3.1"
+            or release_commit != INHIBITED_TAG_COMMIT or release_image != INHIBITED_RELEASE):
+        raise ValueError("M56 requires a dedicated Production session and pinned v1.3.1 restoration")
+
+
 def check_print_binding(request, image, release_commit, release_image, *, replay_array=False):
     """Apply the same Water96 binding before SSH and before the Pi accepts a session."""
     recovery = request.get("action") == "restore-released" or (

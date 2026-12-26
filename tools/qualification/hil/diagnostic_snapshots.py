@@ -7,6 +7,33 @@ STAMP = "Dec 25 2026 22:28:34"
 M56_IMAGE = "4a43a6b3e47b273169e29d291458c58e5f1da3cc1a95b0151ffa72a036a309b3"
 M56_STAMP = "Dec 25 2026 23:44:57"
 MAX_EXPORT = 16 * 1024  # A single v5 report fits one bounded telemetry row.
+ARRAY_STAGES = ("homed", "prepared", "held", "calibrated", "printed", "returned", "parked")
+
+
+def require_checkpoints(summary):
+    """Verify the seven full captures after a run, independently of the trial verdict."""
+    try:
+        report, mcu = summary["diagnostics"], summary["mcu"]
+        measured = mcu["measured"]
+        stages = report["stages"]
+        boot = report["boot_witness"]
+        if (summary["array_diagnostics"] != "checkpoints" or summary["coverage"] != "complete"
+                or report["coverage"] != "complete" or report["issues"]
+                or mcu["coverage"] != "complete" or mcu["image"] != M56_IMAGE
+                or not boot or boot != measured["boot"]
+                or [s["stage"] for s in stages] != list(ARRAY_STAGES)):
+            raise ValueError("Incomplete or unbound Water96 checkpoints")
+        # Calibration is finished before Start. Return and park add no pulses.
+        imaging = mcu["comparison"]["imaging_pairs"]
+        total = mcu["comparison"]["expected_starts_per_port"]
+        for row, count in zip(stages, (0, 0, 0, imaging, total, total, total)):
+            if (row["ack"] != "accepted" or row["mode"] != "full" or not row["stack_words"]
+                    or row["boot"] != boot or row["generation"] != measured["generation"]
+                    or row["window"]["sequence"] != 0 or row["starts"] != [count, count]):
+                raise ValueError("Unexpected Water96 checkpoint at " + row["stage"])
+        return stages
+    except (KeyError, TypeError, IndexError) as exc:
+        raise ValueError("Missing Water96 checkpoint evidence") from exc
 
 
 class SessionExport:

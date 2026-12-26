@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 
 from tools import hil_pilot_contract as contract
+from tools.pi_hil_session import hil_report_sha256
 from . import diagnostic_snapshots as snapshots
 from .batch import require
 from .evidence import _unique
@@ -18,8 +19,12 @@ def _receipt(root, report, mode):
     remote = report["remote_roundtrip"]
     trial = remote["operator_array"]
     session = report["transaction_id"]
-    require(report.get("array_diagnostics") == trial.get("array_diagnostics") == mode,
+    require(report.get("array_diagnostics") == trial.get("array_diagnostics") == mode
+            and remote["performance"].get("array_diagnostics") == mode,
             f"Expected explicit {mode} Water96 recording")
+    # The owner records bench exit after sealing the Pi session. Check it separately below.
+    require(hil_report_sha256({k: v for k, v in remote.items() if k != "bench_exit"}) == remote["report_sha256"],
+            "Pi report digest mismatch")
     require(report["schema_name"] == "labcraft.pi_development_firmware_roundtrip"
             and remote["schema_name"] == "labcraft.pi_development_firmware_remote_roundtrip"
             and report["schema_version"] == remote["schema_version"] == 1
@@ -33,14 +38,18 @@ def _receipt(root, report, mode):
     revision = report["local"]["head"]
     require(re.fullmatch("[0-9a-f]{40}", revision) and report["local"]["clean"] is True
             and candidate["commit"] == revision == remote["preflight"]["development_worktree"]["head"]
-            == remote["postflight"]["development_worktree"]["head"]
-            and candidate["sha256"] == remote["preflight"]["development_artifact_sha256"] == snapshots.M56_IMAGE
-            and candidate["build_stamp"] == snapshots.M56_STAMP, "Expected one verified M56 revision")
+            == remote["postflight"]["development_worktree"]["head"] == remote["stages"][0]["source_commit"]
+            and candidate["sha256"] == remote["preflight"]["development_artifact_sha256"]
+            == remote["stages"][0]["artifact_sha256"] == snapshots.M56_IMAGE
+            and candidate["build_stamp"] == remote["stages"][0]["live_build_stamp"] == snapshots.M56_STAMP,
+            "Expected one verified M56 revision")
 
     final = report["postflight_pi"]["firmware_state"]
     release = remote["preflight"]["released_artifact_sha256"]
     contract.verify_peak_restoration(remote, release, final["sha256"])
-    require(release == contract.INHIBITED_RELEASE and final["valid"] is True
+    require(remote["preflight"]["released_tag"] == "v1.3.1"
+            and remote["preflight"]["released_tag_commit"] == contract.INHIBITED_TAG_COMMIT
+            and release == contract.INHIBITED_RELEASE and final["valid"] is True
             and final["production_ready"] is True and final["role"] == "released",
             "Incomplete released postflight")
     for stage in remote["stages"]:
@@ -96,10 +105,12 @@ def _run(path, mode):
     require(host.get("array_diagnostics") == mode and host["coverage"] == mcu["coverage"] == "complete"
             and host["sha256"] == remote["performance"]["sha256"] and mcu["image"] == snapshots.M56_IMAGE,
             "Missing or mismatched Water96 telemetry")
+    stages = []
     if mode == "passive":
         require("diagnostics" not in host, "Unexpected diagnostic activity in passive recording")
     else:
-        snapshots.require_checkpoints(host)
+        stages = [dict(stage=row["stage"], overhead=row["overhead"], review=row["review"])
+                  for row in snapshots.require_checkpoints(host)]
 
     fixture = trial["fixture_sha256"]
     require(set(fixture) == {"Locations.json", "Obstacles.json", "Plates.json", "RegulatorProfiles.json", "Settings.json"}
@@ -109,7 +120,7 @@ def _run(path, mode):
                     paused_credits=replay["paused_credits"], droplets=replay["total_droplets"])
     return workload, dict(transaction_id=session, roundtrip_sha256=sha256(raw).hexdigest(),
                           telemetry_sha256=host["sha256"], trace_sha256=replay["trace_sha256"],
-                          array_diagnostics=mode, review=mcu["review"], metrics=_metrics(trial, host))
+                          array_diagnostics=mode, review=mcu["review"], stages=stages, metrics=_metrics(trial, host))
 
 
 def compare(baseline, checkpoints):

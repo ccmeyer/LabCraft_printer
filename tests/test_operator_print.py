@@ -47,7 +47,14 @@ def test_pickup_preview_and_separate_grant_before_ssh(pilot, print_candidate, mo
     sequence = " ".join(plan["sequence"])
     assert ("on_imager_timeout" in plan) == (action == "attended-array")
     assert ("on_preprint_failure" in plan) == (action == "attended-array")
+    if action != "attended-array":
+        assert "array_diagnostics" not in plan
+        assert firmware.main([*args, "--dry-run", "--array-diagnostics", "passive"]) == 1
+        assert "require an attended array" in capsys.readouterr().err
     if action == "attended-array":
+        assert plan["array_diagnostics"] == "checkpoints"
+        assert firmware.main([*args, "--dry-run", "--array-diagnostics", "passive"]) == 0
+        assert json.loads(capsys.readouterr().out) == dict(plan, array_diagnostics="passive")
         assert "one Start" in sequence and "fresh idle" in sequence
         assert all(text in sequence for text in ("200 uL", "calibration", "one 96-well array", "Pause", "Resume", "park"))
         interruption = " ".join(plan["on_imager_timeout"])
@@ -387,6 +394,9 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
     parent.write_text(json.dumps(dict(result, motion_grant_sha256=stopped["request_digest"])))
     if fault.startswith("array-stranded-start"):
         # Pin only the temporary owner's receipts and captures in this test.
+        for key, value in {"LEGACY_PRINT_IMAGE": contract.PRINT_IMAGE, "PRINT_IMAGE": "f" * 64}.items():
+            monkeypatch.setattr(contract, key, value)
+            monkeypatch.setitem(pilot.worker, key, value)
         monkeypatch.setattr(firmware, "ARCHIVED_START_RECEIPT", firmware.file_sha256(parent))
         remote_folder = Path(original["report_path"]).parent / "operator-print"
         local_folder = parent.parent / "operator-print"
@@ -542,7 +552,7 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
                                    "pickup", "pickup-refused", "pickup-crash", "pickup-revoked", "pickup-expired",
                                    "pickup-recovery", "pickup-pending", "calibration", "calibration-recovery",
                                    "calibration-no-park", "calibration-no-measurement",
-                                   "array", "array-recovery", "array-incomplete", "array-bad-replay",
+                                   "array", "array-passive", "array-recovery", "array-incomplete", "array-bad-replay",
                                    "array-interrupted", "array-no-measurement", "array-preflight", "array-start-refused",
                                    "array-uncertain",
                                    "array-secondary", "array-stranded", "array-stranded-pending",
@@ -595,9 +605,10 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
         if fault == "app":
             (folder / "app.log").write_text("Rack Load blocked (slot 1). Partial printer update.\n")
             raise ValueError("app crashed")
-        if fault == "array":
+        mode = request.get("array_diagnostics")
+        if fault in ("array", "array-passive"):
             rows = [
-                dict(kind="start", version=1, seq=0, t_ns=100, session=session),
+                dict(kind="start", version=1, seq=0, t_ns=100, session=session, array_diagnostics=mode),
                 dict(kind="stage", stage="held", seq=1, t_ns=101),
                 dict(kind="end", dropped=0, seq=2, t_ns=102),
             ]
@@ -606,7 +617,7 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
             (folder / "telemetry.jsonl").write_bytes(b'{"kind":"start"')
         if pickup:
             child = os.getpid()
-            printing.register(owner.conn, session, "token", child, pilot.config, request["action"])
+            printing.register(owner.conn, session, "token", child, pilot.config, request["action"], mode)
             with monkeypatch.context() as patch:
                 patch.setattr(os, "getppid", lambda: child)
                 with pytest.raises(control.HilMachineBusy):
@@ -617,7 +628,10 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
                 if array:
                     with pytest.raises(control.HilMachineBusy):
                         printing.claim(owner.conn, session, "token", child, child, pilot.config, "attended-calibration")
-                printing.claim(owner.conn, session, "token", child, child, pilot.config, action)
+                    changed = "passive" if mode == "checkpoints" else "checkpoints"
+                    with pytest.raises(control.HilMachineBusy):
+                        printing.claim(owner.conn, session, "token", child, child, pilot.config, action, changed)
+                printing.claim(owner.conn, session, "token", child, child, pilot.config, action, mode)
                 events = pickup_events(calibration, array)
                 if (fault or "").startswith("array-stranded-start"):
                     events = list(events)[:5]
@@ -690,14 +704,33 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
     monkeypatch.setattr(printing, "launch", app)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
     key, grant = contract.ATTENDED_FIXTURES[action]
+    if fault == "array-passive":
+        print_candidate += ["--array-diagnostics", "passive"]
     code, receipt, result = pilot.attempt(*print_candidate, "--attended-confirmation", grant,
         "--execute", "--pilot-expires-utc", expiry)
     remote = result["remote_roundtrip"]
-    assert (code == 0) == (fault in (None, "pickup", "calibration", "array")), remote.get("failure", result)
-    if fault == "array":
+    assert (code == 0) == (fault in (None, "pickup", "calibration", "array", "array-passive")), remote.get("failure", result)
+    if fault in ("array", "array-passive"):
+        mode = "passive" if fault == "array-passive" else "checkpoints"
+        assert result["array_diagnostics"] == remote["operator_array"]["array_diagnostics"] == mode
+        assert remote["performance"]["array_diagnostics"] == mode
         assert remote["performance"]["coverage"] == "complete"
         assert remote["operator_array"]["mcu_boot_count"] > 0
         assert remote["performance"]["mcu"]["issues"] == ["missing_export"]
+        grant = pilot.worker["session_grant"]
+        assert grant(pilot.last_request)["request"]["array_diagnostics"] == mode
+        previous = dict(pilot.last_request)
+        del previous["array_diagnostics"]
+        with pytest.raises(ValueError, match="diagnostic mode"):
+            grant(previous)
+        with pytest.raises(ValueError, match="diagnostic mode"):
+            grant(previous, replay_array=True)
+        with pytest.raises(ValueError, match="diagnostic mode"):
+            grant(dict(previous, array_diagnostics="reset"))
+        monkeypatch.setitem(pilot.worker, "LEGACY_PRINT_IMAGE", previous["development_artifact_sha256"])
+        assert grant(previous, replay_array=True)["request"] == previous
+        with pytest.raises(ValueError, match="diagnostic mode"):
+            grant(previous)
     if fault in ("app", "calibration"):
         assert remote["performance"]["coverage"] == "unavailable"
     if fault == "pickup-pending":
@@ -1249,7 +1282,8 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
             if calibration_run:
                 req.update(action="attended-calibration", attended_confirmation=contract.ATTENDED_CALIBRATION)
                 if interruption:
-                    req.update(action="attended-array", attended_confirmation=contract.ATTENDED_ARRAY)
+                    req.update(action="attended-array", attended_confirmation=contract.ATTENDED_ARRAY,
+                               array_diagnostics="checkpoints")
                     with pytest.raises(ValueError, match="unacknowledged imager trigger"):
                         printing.launch(owner, req, config, state, folder)
                     stopped = printing.pickup_steps(db, session)

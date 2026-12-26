@@ -24,6 +24,7 @@ param(
   [string]$PickupSessionId = "",
   [string]$CalibrationSessionId = "",
   [string]$ArraySessionId = "",
+  [ValidateSet("passive","checkpoints")][string]$ArrayDiagnostics,
   [string]$ExpiresUtc = "",
   [ValidateRange(30, 86400)]
   [int]$LaunchTimeoutSeconds = 1800,
@@ -33,6 +34,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+if ($PSBoundParameters.ContainsKey("ArrayDiagnostics") -and $Action -ne "Operator-Array") {
+  throw "Array diagnostics require Operator-Array."
+}
 if ($Action -in @("Operator-Print", "Operator-Pickup", "Operator-Calibration", "Operator-Array")) {
   if ($RuntimeMode -ne "Hardware" -or $QualificationScenario -ne "Normal" -or
       (($Action -eq "Operator-Print") -ne [bool]$PrintSessionId) -or
@@ -58,6 +62,7 @@ if ($Action -in @("Operator-Print", "Operator-Pickup", "Operator-Calibration", "
   if ($ArraySessionId) {
     $options.Action = "Attended-Array"
     $options.AttendedArrayId = $ArraySessionId
+    if ($PSBoundParameters.ContainsKey("ArrayDiagnostics")) { $options.ArrayDiagnostics = $ArrayDiagnostics }
   } elseif ($CalibrationSessionId) {
     $options.Action = "Attended-Calibration"
     $options.AttendedCalibrationId = $CalibrationSessionId

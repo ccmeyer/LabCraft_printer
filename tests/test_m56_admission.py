@@ -49,6 +49,24 @@ def test_exclusive_grant(preview):
     assert not policy.service_image_allowed(policy.M56_IMAGE, c01=True)
 
 
+@pytest.mark.parametrize("slot", ["app_mcu_id", "production_service_id"])
+def test_controller_and_owner_bind_inhibited_session_to_exact_restore(slot):
+    fields = dict(action="safe-pilot", released_tag="v1.3.1", **{slot: "id"})
+    def check(req, commit=policy.INHIBITED_TAG_COMMIT, release=policy.INHIBITED_RELEASE):
+        policy.check_production_binding(req, policy.M56_IMAGE, commit, release)
+
+    check(fields)
+    for action in ("roundtrip", "activate-development", "attended-2104"):
+        with pytest.raises(ValueError, match="dedicated Production"):
+            check(dict(fields, action=action))
+    with pytest.raises(ValueError, match="pinned"):
+        check(fields, commit="0"*40)
+    with pytest.raises(ValueError, match="pinned"):
+        check(fields, release="0"*64)
+    with pytest.raises(ValueError, match="pinned"):
+        check(dict(fields, released_tag="unreviewed"))
+
+
 def test_legacy_binding_is_for_release_recovery_only():
     def check(action, **kwargs):
         fields = dict(action=action, workflow_config=policy.PRINT_BINDING, development_repo=policy.PRINT_CHECKOUT,

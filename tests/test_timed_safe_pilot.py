@@ -206,7 +206,12 @@ def test_powershell_argument_transport_offline(tmp_path):
     image = runner.firmware._git_bytes(runner.firmware.REPO_ROOT, f"{head}:{runner.firmware.ARTIFACT_RELATIVE_PATH}")
     result = runner.invoke(runner.FIRMWARE, dict(params, PressureFreshnessId=key))
     digest = hashlib.sha256(image).hexdigest()
-    if digest in (runner.contract.INHIBITED_IMAGE, runner.contract.C01_IMAGE):
+    if digest == runner.contract.M56_IMAGE:
+        assert result.returncode == 1 and "dedicated Water96 or idle Production" in result.stderr
+        assert "Firmware wrapper elapsed_ms=" in result.stdout
+        result = runner.invoke(runner.FIRMWARE, dict(params, AppMcuId=key))
+        expected = ["candidate SAFE", "app reconnect and CLEAR", "same-image SAFE witness", "release SAFE"]
+    elif digest in (runner.contract.INHIBITED_IMAGE, runner.contract.C01_IMAGE):
         c01 = digest == runner.contract.C01_IMAGE
         reason = runner.contract.reserved_message(digest)
         assert result.returncode == 1 and reason in result.stderr

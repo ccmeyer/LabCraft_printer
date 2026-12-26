@@ -82,7 +82,8 @@ def simulated_permit():
     return SimpleNamespace(binding=binding(), check=lambda: None, write=lambda operation: operation())
 
 
-@pytest.mark.parametrize("image", [hil_pilot_contract.PRODUCTION_SERVICE_IMAGE, hil_pilot_contract.M1B_PRESSURE_IMAGE,
+@pytest.mark.parametrize("image", [hil_pilot_contract.PRODUCTION_SERVICE_IMAGE, hil_pilot_contract.M56_IMAGE,
+                                   hil_pilot_contract.M1B_PRESSURE_IMAGE,
                                    hil_pilot_contract.M45_PRESSURE_IMAGE, hil_pilot_contract.M45_EXPORT_IMAGE,
                                    hil_pilot_contract.M45_STARTUP_IMAGE, hil_pilot_contract.M45_RECOVERY_IMAGE,
                                    hil_pilot_contract.M45_RECORDER_IMAGE])

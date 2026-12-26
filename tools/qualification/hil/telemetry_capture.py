@@ -16,7 +16,7 @@ _CLOSE_TIMEOUT = 1.0
 _RESERVED_FIELDS = {"kind", "seq", "t_ns"}
 
 
-def attach_telemetry(machine, path, session, *, image=None, expired=None):
+def attach_telemetry(machine, path, session, *, image=None, expired=None, array_diagnostics=None):
     """Attach to the existing app callbacks using a new file outside Git worktrees."""
     if getattr(machine, "_telemetry_capture", None) is not None:
         raise ValueError("Telemetry already attached")
@@ -27,11 +27,11 @@ def attach_telemetry(machine, path, session, *, image=None, expired=None):
             or any((parent / ".git").exists() for parent in path.parents)):
         raise ValueError("Expected an absolute external telemetry path")
     from .diagnostic_snapshots import IMAGE, M56_IMAGE, SessionExport
-    recorder = _Telemetry(machine, path, session)
+    recorder = _Telemetry(machine, path, session, array_diagnostics)
     if image in (IMAGE, M56_IMAGE):
         recorder.session_export = SessionExport(image=image, record=recorder.record)
         # Passive logging does not itself grant a command channel.
-        if image == M56_IMAGE and callable(expired):
+        if image == M56_IMAGE and callable(expired) and array_diagnostics != "passive":
             recorder.diagnostics_expired = expired
     machine._telemetry_capture = recorder
     return recorder
@@ -60,7 +60,7 @@ class _Telemetry:
             self.record("diagnostic_skipped", dict(stage=stage))
         return sent
 
-    def __init__(self, machine, path, session):
+    def __init__(self, machine, path, session, array_diagnostics=None):
         from HostBlackBoxLog import EvidenceWriter, MAX_LOG_BYTES
 
         self._machine = machine
@@ -72,7 +72,10 @@ class _Telemetry:
         self._written_bytes = 0
         self.dropped = 0
         self.error = None
-        self._queue.append(self._row("start", {"version": 1, "session": session}))
+        header = {"version": 1, "session": session}
+        if array_diagnostics is not None:
+            header["array_diagnostics"] = array_diagnostics
+        self._queue.append(self._row("start", header))
         self._writer = EvidenceWriter(max_pending=1)
         self._output = path.open("xb", buffering=0)
         try:

@@ -506,7 +506,7 @@ def summarize(path, *, session=None, roundtrip=None):
     snapshots = None
     export = None
     path = Path(path)
-    observed_session = dropped = None
+    observed_session = dropped = array_diagnostics = None
     total = index = previous_at = 0
     problem = None
     digest = sha256()
@@ -541,6 +541,9 @@ def summarize(path, *, session=None, roundtrip=None):
                             problem = "session_mismatch"
                             continue
                         observed_session = row["session"]
+                        if "array_diagnostics" in row:
+                            array_diagnostics = row["array_diagnostics"]
+                            _require(array_diagnostics in ("passive", "checkpoints"))
                     elif dropped is not None or kind == "start":
                         problem = "unexpected_session_boundary"
                         continue
@@ -555,6 +558,9 @@ def summarize(path, *, session=None, roundtrip=None):
                             from .diagnostic_snapshots import SnapshotReplay
                             snapshots = SnapshotReplay()
                         replay.rows[kind] += 1
+                        if (array_diagnostics == "checkpoints" and kind == "diagnostic_request"
+                                and row.get("stage") != replay.last_stage):
+                            snapshots.issues.add("checkpoint_stage_mismatch")
                         snapshots.observe(row, binding)
                     elif kind in {"hello", "hello_ack", "status_tail"}:
                         replay.rows[kind] += 1
@@ -593,6 +599,8 @@ def summarize(path, *, session=None, roundtrip=None):
     report = dict(schema="telemetry-report-v1", session=observed_session, coverage=coverage, issues=issues,
                   sha256=digest.hexdigest() if digest is not None else None, rows=dict(replay.rows), dropped=dropped,
                   **replay.report(keep_intervals=coverage == "complete"))
+    if array_diagnostics is not None:
+        report["array_diagnostics"] = array_diagnostics
     if binding.hello_count or export is not None:
         report["recorder_binding"] = binding.report(coverage == "complete")
     if export is not None or roundtrip is not None:

@@ -43,6 +43,7 @@ param(
   [string]$AttendedPickupId = "",
   [string]$AttendedCalibrationId = "",
   [string]$AttendedArrayId = "",
+  [ValidateSet("passive","checkpoints")][string]$ArrayDiagnostics,
   [string]$AttendedStartupId = "",
   [string]$AttendedSustainedId = "",
   [string]$AttendedRegulatorsId = "",
@@ -163,6 +164,7 @@ if ($AttendedPrintId) { $arguments += @("--attended-print-id", $AttendedPrintId)
 if ($AttendedPickupId) { $arguments += @("--attended-pickup-id", $AttendedPickupId) }
 if ($AttendedCalibrationId) { $arguments += @("--attended-calibration-id", $AttendedCalibrationId) }
 if ($AttendedArrayId) { $arguments += @("--attended-array-id", $AttendedArrayId) }
+if ($PSBoundParameters.ContainsKey("ArrayDiagnostics")) { $arguments += @("--array-diagnostics", $ArrayDiagnostics.ToLowerInvariant()) }
 if ($AttendedStartupId) { $arguments += @("--attended-startup-id", $AttendedStartupId) }
 if ($AttendedSustainedId) { $arguments += @("--attended-sustained-id", $AttendedSustainedId) }
 if ($AttendedRegulatorsId) { $arguments += @("--attended-regulators-id", $AttendedRegulatorsId) }
