@@ -11,10 +11,11 @@ Multiple rows share each printer session.
 Join the [evidence review](m9_qualification_evidence.csv) to the original
 matrix by ID. It preserves the [reviewed priorities](application_restructuring.md#water96-evidence-m41)
 from `9934e9d9`, including provisional D03, and identifies the **next
-action** for each case. The
-existing acceptance gates, sample requirements and original verdicts still
-apply. A reference locates the procedure, test or prior decision. It does
-not certify that a test ran on the final candidate.
+action** for each case. The original minimum samples, gates and verdicts
+still apply. Use **Offline checks** to find existing tests. Paths separated
+by ` | ` identify files to inspect for the relevant behavior. A path carries
+no pass credit. C05 needs a separate measurement decision and H02 needs
+owner disposition, so neither lists an executable check.
 
 | Next action | Cases | Decision |
 | --- | ---: | --- |
@@ -24,8 +25,9 @@ not certify that a test ran on the final candidate.
 | Conditional | 1 | E05 depends on the observed origin and any change to the reduced path. |
 | Deferred | 1 | C05 remains outside the approved measurement scope. |
 
-The development baseline for this review is `a7f0370a`. Its Production
-image (`ca226aaf`) matches the attended `10bdb59d` trial. Session
+The development baseline for this review is `b721ba15`. Its Production
+image (`ca226aaf`) matches the attended `10bdb59d` trial byte for byte.
+The app and host tools have changed since then. Session
 `c16de2c1-c9e9-4729-a241-40fc65e039bc` recorded 96 distinct wells,
 960 credited drops and one Pause and Resume after 48 credits. Both SAFE
 reports passed 30/30. The first paused status showed XY after H1. This
@@ -35,25 +37,38 @@ resolved the historical M9B.4 verification hold on its tested revision.
 
 ### Before allocating bench time
 
-Use this order for the **20 Bench cases**. These are proposed samples,
-not a session count or permission to run. Group compatible observations
+Use this order for the **20 Bench cases**. The number of sessions depends
+on admission, fixture changes and recovery. Group compatible observations
 only within an admitted workload. Keep each required start, independent
 sample, recovery boundary and [acceptance gate](#acceptance-gates-for-the-matrix).
 
 **Do now, offline.** Bind B01–B14 to the selected pair and rehearse each
 new or changed action through refusal and recovery before admission (B14).
-Use [Water96 controls](application_restructuring.md#offline-water96-scenarios)
+Use [Water96 controls](application_restructuring.md#offline-water96-scenarios),
+[interruption and restart](application_restructuring.md#offline-water96-interruption-and-restart)
 and [tracked serial cases](../tools/qualification/hil/coverage.md#tracked-dispense-and-restart-tests)
 to distinguish a pending command, a saved credit and an unresolved delivery.
 Match [C01–C04 and D01–D03](hil_9s_tracked_resources.md#preceding-dry-evidence)
 by image, fixture and workload. Retain the failed reports, timing exceptions
 and limited functional decisions. Leave C05 deferred.
 
+Start with the D04 row from the Windows worktree. All of its listed checks
+use Python with simulated devices. Select host tests separately for rows
+that also reference C++.
+
+```powershell
+$case = Import-Csv docs/m9_qualification_evidence.csv | Where-Object ID -eq 'D04'
+$files = $case.'Offline checks' -split ' \| '
+.\tools\run_worktree_tests.ps1 -PytestArgs (@('-q') + $files)
+```
+
 1. **D04 · Resolve admission first.** The [four-well rehearsal and stage
    checks](hil_10p_water_pilot.md) exist. Admission is closed. The source
    check still requires the app at `4853f71f` and firmware at `3b7358cb` apart
-   from the image. At `a7f0370a` the app differed in 53 files and the firmware
-   guidance differed. The helper Git blob matched. Later LC-001 sessions
+   from the image. At `b721ba15` the app differs in 53 files and the only
+   other firmware difference is `firmware/AGENTS.md`. The recipe and helper
+   Git blob match their pins. The [Production preview](hil_10o_water_stage.md)
+   reports `reviewed_image=false`, `admitted=false` and no parent. Later LC-001 sessions
    intervened in the required [same-boot D03 history](hil_10p_water_pilot.md#after-the-hil-10r-refusal).
    Reconcile exact sources, recipe, helper, installation, boot, journal,
    refusals and recoveries before proposing a new stage. Keep the historical
@@ -76,12 +91,15 @@ and limited functional decisions. Leave C05 deferred.
    predecessor immediately before one powered train on the same boot,
    machine, revision and image. Verify actual origin, reversal, release,
    recovery and three resumed pulses. Require each extent before the
-   software threshold with the peer quiet. Review E05 for a missing origin
+   software threshold with the peer quiet. These four passive and powered
+   pairs require eight separately restored sessions under the existing rules.
+   Review E05 for a missing origin
    or changed reduced path. Restore original geometry before Production.
 3. **F01–F02 · Inhibited Production.** Rebind the existing service suite
    to the frozen image for one grant before powered Production work.
-   Retain separate [startup and
-   watchdog evidence](m9c6_watchdog_startup.md). Exercise one normal
+   Retain separate [startup and watchdog evidence](m9c6_watchdog_startup.md)
+   for post-DFU, pin, cold power, software start and inhibited watchdog expiry.
+   Exercise one normal
    [reconnect and Clear](../tools/qualification/app_mcu_suite.py), checking
    fresh session, lost motion trust and synchronized idle counters. The busy
    bounded WAIT → Pause → Clear needs its own guarded action and admission.
@@ -121,13 +139,18 @@ and limited functional decisions. Leave C05 deferred.
    each for single, two-stock and fill designs, preserving untouched later
    stock and checking an editable copy. Use a separate clean Stop After Well,
    confirmed Clear, head exchange, review, cancellation then confirmation
-   and deliberate continuation. For G06 use an independent verified partial
-   and one new measurement. Reopen and reconcile both volume segments and
+   and deliberate continuation. For G06, first verify the F06 remainder
+   at the original calibration. Apply one new measurement before continuing
+   that approved partial, or collect a separate verified partial if the
+   fixtures differ. Reopen and reconcile both volume segments and
    remaining budget. Use G08 for isolated copy checks. Apply G09 history
    and export review across all G plates and F interruptions.
 
 **At each boundary** the agent prepares the exact preview, checks the
-candidate, limits and custody, and records results and restoration (H01).
+candidate, limits and custody, drives the admitted controls and records
+results and restoration (H01). For D04 the operator verifies the initial
+fixture, gripper opening, secure pickup and physical return as described
+on the [run sheet](hil_10h_water_run_sheet.md#what-to-confirm-at-the-pi).
 Ask the operator once per permitted scope for attendance, fixture, clearance
 and authority. Obtain fresh physical observations, decisions and any
 separately required grants when due. Preserve holds and original verdicts.
