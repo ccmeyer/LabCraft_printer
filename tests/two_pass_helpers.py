@@ -102,7 +102,7 @@ def interrupted_second_stock(factory, machine, memory_serial, tmp_path, request,
     return run, first, second, before, intent
 
 
-def _read_canceled_dispense(run, receipt, seq, *, conflicting=None):
+def _read_canceled_dispense(run, receipt, seq, *, conflicting=None, advance=True):
     """Read both raw status chunks through the same production parser and drain."""
     from types import SimpleNamespace
 
@@ -121,7 +121,7 @@ def _read_canceled_dispense(run, receipt, seq, *, conflicting=None):
                             position=position)) == 0
         assert not run.experiment.get_execution_resume_eligibility().get("review_dispense")
         allowed = [CLEAR_QUEUE]
-        if not conflicting:
+        if not conflicting and advance:
             _advance(trial, feed)
             assert run.experiment.get_execution_resume_eligibility()["review_dispense"]
             allowed.append(CMD_MAP["WAIT"])

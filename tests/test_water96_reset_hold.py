@@ -9,7 +9,7 @@ from DispenseResult import DispenseResult
 from hil_rack import deliver_status, machine
 from rack_transfer_helpers import rack_app
 from test_execution_dispense_recovery import _open
-from test_hil_rack_array import water96_serial_run
+from test_hil_rack_array import start_water96_to_b6, water96_serial_run
 from test_regulator_motion_recovery import _outcome, _terminal
 from tools.qualification.hil.array_observer import snapshot
 
@@ -21,13 +21,9 @@ def test_reset_with_unverified_water96_dispense(water96_serial_run, tmp_path, ex
     ctrl, board = run.controller, run.board
     ctrl._reset_report_log_path = tmp_path / "reset.jsonl"
     board.reset_report_received.connect(ctrl.handle_reset_report)
-    ctrl.print_array(evap_plate_dock_confirmed=True)
-    while run.queue and run.queue[0].kwargs.get("well_id") != "B6":
-        run.retire()
-    cmd = run.queue[0]
+    cmd = start_water96_to_b6(run)
     seq = cmd.command_number
-    assert cmd.command_type == "DISPENSE" and cmd.param1 == 5 and seq == run.last + 1
-    assert len(run.dispatches) == 7 and len(run.credits) == 6
+    assert seq == run.last + 1
     for total in (30, 32):
         deliver_status(board, _terminal(seq=seq, completed=run.last, drop_total=total, **run.position))
     assert cmd.status == "Executing"
@@ -74,7 +70,8 @@ def test_reset_with_unverified_water96_dispense(water96_serial_run, tmp_path, ex
 
     model, reopened = _open(experiment_model_factory, run.experiment)
     info = reopened.get_execution_resume_eligibility()
-    assert not info["can_activate_runtime"] and not info["can_resume_hardware"] and not info.get("review_dispense")
+    assert not info["can_activate_runtime"] and not info["can_start_hardware"]
+    assert not info["can_resume_hardware"] and not info.get("review_dispense")
     assert ("between_valves" if observations else "No verified") in info["dispense_evidence"]
     with pytest.raises(RuntimeError):
         model.load_authoritative_execution_runtime()
