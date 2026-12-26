@@ -24,6 +24,8 @@ function(task_section out unit start stop)
     set(${out} "${section}" PARENT_SCOPE)
 endfunction()
 
+task_section(DIAG_ISR Orchestrator "if (DiagnosticControl::request(cmd.cmd))" "#endif")
+task_section(DIAG_IDLE Orchestrator "bool Orchestrator::diagnosticIdle()" "bool Orchestrator::takeDiagnostic(")
 task_section(HELLO Orchestrator "case CMD_HELLO: {" "case CMD_GOODBYE:")
 task_section(SESSION_CLOSE Orchestrator "if (_shutdownRequested) {" "if (recoveringRegulators()) {")
 task_section(REPORT_READY PressureProbe "bool logReady(" "const char* const metrics")

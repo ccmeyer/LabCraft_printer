@@ -19,6 +19,7 @@
 #include "RegulatorPausePolicy.h"
 #include "RegulatorMotionPolicy.h"
 #include "DiagnosticProfile.h"
+#include "DiagnosticControl.h"
 #if LC_PRODUCTION_DIAGNOSTICS
 #include "SelfTestCommandPolicy.h"
 #endif
@@ -432,10 +433,18 @@ public:
   HomeInterruptionPolicy::Lifecycle _homeLifecycle{};
   RegulatorPausePolicy::Snapshot _regulatorPauseSnapshot{};
 
+#if LC_PERFORMANCE_RECORDER && !LC_PRESSURE_QUALIFICATION
+  DiagnosticControl::Slot _diagnostics;
+  bool diagnosticIdle() const;
+  bool takeDiagnostic(uint32_t sequence);
+#endif
   struct AckMessage {
       uint8_t ackCmd = 0;
       uint8_t seq8 = 0;
 #if LC_PERFORMANCE_RECORDER
+#if !LC_PRESSURE_QUALIFICATION
+      bool diagnosticReservation = false;
+#endif
       bool adjacentIdentityHello = false; // Internal only, occupies alignment padding.
 #endif
       uint32_t seq32 = 0;

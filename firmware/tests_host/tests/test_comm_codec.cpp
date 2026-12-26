@@ -686,3 +686,62 @@ TEST(CommCodecRecovery, OversizeLenRejectedAndReturnsToWaitStart) {
     UNSIGNED_LONGS_EQUAL(0xF3u, recovered.cmd);
     UNSIGNED_LONGS_EQUAL(0x01u, recovered.seq8);
 }
+
+#include "DiagnosticControl.h"
+
+TEST(CommCodec, DiagnosticControlRequiresExactBuildFrame) {
+    using namespace DiagnosticControl;
+    uint8_t data[] = {Get, 9, 0x10, 4, 9, 0, 0, 0x80, 1, 4, 42, 0, 0, 0,
+                      2, 4, 1, 0, 0, 0, 3, 0};
+    CHECK(canonical(data, 20));
+    auto decoded = CommCodec::decodeCommand(data, 20);
+    UNSIGNED_LONGS_EQUAL(0x80000009u, decoded.seq32);
+    UNSIGNED_LONGS_EQUAL(42, decoded.p1);
+    UNSIGNED_LONGS_EQUAL(1, decoded.p2);
+    for (unsigned n = 0; n <= sizeof(data); ++n)
+        if (n != 20) CHECK_FALSE(canonical(data, n));
+    const unsigned fixed[] = {0,1,2,3,4,7,8,9,14,15,16,17,18,19};
+    for (unsigned i : fixed) {
+        data[i] ^= 0x80;
+        CHECK_FALSE(canonical(data, 20));
+        data[i] ^= 0x80;
+    }
+    data[0] = Reset;
+    CHECK_FALSE(canonical(data, 20));
+    data[16] = 0;
+    CHECK(canonical(data, 20));
+    data[0] = Get;
+    CHECK(canonical(data, 20));
+    uint8_t ack[11];
+    UNSIGNED_LONGS_EQUAL(11, CommCodec::buildAckPayload(Ack, 9, decoded.seq32, true,
+                                                       ack, sizeof(ack), true, 1));
+    const uint8_t expected[] = {0x72,9,0x10,4,9,0,0,0x80,0x11,1,1};
+    MEMCMP_EQUAL(expected, ack, sizeof(expected));
+}
+
+TEST(CommCodec, DiagnosticControlNeverDefersBusyCanceledExpiredOrReplayedWork) {
+    DiagnosticControl::Slot slot;
+    const uint32_t seq = 0x80000001u;
+    slot.hello(42);
+    CHECK_FALSE(slot.reserve(0, seq, true, true, false, 0));
+    CHECK_FALSE(slot.reserve(41, seq, true, true, false, 0));
+    CHECK_FALSE(slot.reserve(42, seq, false, true, false, 0));
+    CHECK_FALSE(slot.reserve(42, seq, true, true, false, 1));
+    CHECK(slot.reserve(42, seq+1, true, false, true, UINT32_MAX-10));
+    CHECK_FALSE(slot.reserve(42, seq+2, true, true, false, 0));
+    CHECK(slot.full && !slot.reset);
+    CHECK(slot.take(42, true, 5));
+    CHECK_FALSE(slot.take(42, true, 5));
+    CHECK(slot.reserve(42, seq+3, true, true, false, UINT32_MAX-10));
+    CHECK_FALSE(slot.take(42, true, 89));
+    CHECK(slot.reserve(42, seq+4, true, true, false, 100));
+    CHECK_FALSE(slot.take(42, false, 101));
+    CHECK(slot.reserve(42, seq+5, true, true, false, 102));
+    slot.hello(42);
+    CHECK_FALSE(slot.take(42, true, 103));
+    CHECK_FALSE(slot.reserve(42, seq+5, true, true, false, 104));
+    slot.hello(43);
+    CHECK(slot.reserve(43, seq, true, true, false, 105));
+    CHECK(slot.reset && !slot.full);
+    CHECK(slot.take(43, true, 106));
+}
