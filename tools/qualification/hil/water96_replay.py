@@ -162,7 +162,7 @@ def _read_pass_events(rows, terminal, credited):
     return dispatches, completed, observed_controls
 
 
-def _experiment(directory):
+def _water96_bundle(directory):
     from AuthoritativeExecutionLoad import inspect_authoritative_execution
 
     names = ("experiment_design.json", "execution_plan.json", "execution_calibrations.json",
@@ -192,6 +192,14 @@ def _experiment(directory):
             and record and record.measured_volume_nL and not record.is_fill and record.factor_name == "Water"
             and record.printer_head_id == stock.printer_head_id and record.stock_id == stock.stock_id
             and record.effective_volume_nL == stock.effective_volume_nL, "No matching measured Water calibration")
+    return bundle, record, files
+
+
+def _experiment(directory):
+    bundle, record, files = _water96_bundle(directory)
+    plan = bundle.plan
+    stock, = plan.stocks
+    basis = plan.volume_basis
     # Each uploaded 1x target uses one 1x stock. Use the application's nearest whole-drop rule.
     drops = round(1 / (stock.effective_volume_nL / basis.final_reaction_volume_nL))
     require(drops > 0 and all(len(w.dispenses) == 1 and w.dispenses[0].target_dispenses == drops for w in plan.wells),
