@@ -34,6 +34,67 @@ def _status(at, epoch=2, **data):
     return _row("status", at, epoch=epoch, monotonic_ns=at * MS, **data)
 
 
+def _binding_rows():
+    return [
+        _start(),
+        _row("hello", 1, epoch=2, hello_seq=0x80000000, regulator_session=123),
+        _row("hello_ack", 2, epoch=2, hello_seq=0x80000000),
+        _status(3, cmd_depth=0), _status(4, X=-1), _status(5, cmd_depth=1),
+        _row("imager", 6, epoch=2, requested_droplet_count=0, reason="acknowledged",
+             trigger_high_ns=1, ack_seen_ns=2),
+        _row("imager", 7, epoch=2, requested_droplet_count=1, reason="acknowledged",
+             trigger_high_ns=3, ack_seen_ns=4),
+        dict(_command("sent", 8, name="DISPENSE"), pairs=10, tracked=True),
+        _command("completed", 9, name="DISPENSE"),
+    ]
+
+
+def test_independent_host_binding(tmp_path):
+    path = tmp_path / "telemetry.jsonl"
+    _trace(path, [*_binding_rows(), _row("end", 10, dropped=0)])
+    report = summarize(path, session="alpha")
+    assert report["recorder_binding"] == dict(
+        hello_seq=0x80000000, hello_count=1, regulator_session=123, status_chunks=[2, 1], issues=[],
+        trains=[dict(command_number=None, pairs=1, tracked=False, completed=True),
+                dict(command_number=10, pairs=10, tracked=True, completed=True)])
+
+
+@pytest.mark.parametrize("extra, issue", [
+    (_row("hello", 10, epoch=2, hello_seq=123), "multiple_hello"),
+    (_status(10, epoch=3, X=1), "transport_epoch_mismatch"),
+    (_status(10, X=1, cmd_depth=1), "unknown_status_chunk"),
+    (_row("stage", 10, stage="failed"), "interrupted"),
+    (_command("sent", 10, name="DISPENSE_PRINT"), "unsupported_dispense"),
+    (_command("sent", 10, name="DISPENSE"), "ambiguous_dispense"),
+    (_row("imager", 10, epoch=2, reason="edge_timeout", requested_droplet_count=1,
+          trigger_high_ns=5), "unconfirmed_trigger"),
+])
+def test_inconclusive_comparison_keeps_host_observations(tmp_path, extra, issue):
+    path = tmp_path / "telemetry.jsonl"
+    _trace(path, [*_binding_rows(), extra, _row("end", 11, dropped=0)])
+    report = summarize(path)
+    assert report["coverage"] == "complete"
+    assert issue in report["recorder_binding"]["issues"]
+
+
+@pytest.mark.parametrize("field", ["regulator_session", "hello_seq"])
+def test_invalid_handshake_cannot_bind_telemetry(tmp_path, field):
+    path = tmp_path / "telemetry.jsonl"
+    rows = _binding_rows()
+    rows[1][field] = False
+    _trace(path, [*rows, _row("end", 10, dropped=0)])
+    binding = summarize(path)["recorder_binding"]
+    assert binding[field] is None and binding["issues"]
+
+
+def test_pending_dispense_cannot_supply_completed_pairs(tmp_path):
+    path = tmp_path / "telemetry.partial"
+    _trace(path, _binding_rows()[:-1])
+    binding = summarize(path)["recorder_binding"]
+    assert not binding["trains"][-1]["completed"]
+    assert set(binding["issues"]) == {"incomplete_telemetry", "incomplete_train"}
+
+
 def test_summary_of_a_complete_recording(tmp_path):
     path = tmp_path / "telemetry.jsonl"
     raw = _trace(path, [

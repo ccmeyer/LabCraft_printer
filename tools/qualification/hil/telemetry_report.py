@@ -75,6 +75,112 @@ def _group(groups, name):
     return name if name in groups or len(groups) < _MAX_GROUPS else "other"
 
 
+class _RecorderBinding:
+    """Independent app observations for a single MCU recorder interval."""
+
+    def __init__(self):
+        self.hello_seq = self.epoch = self.regulator_session = None
+        self.hello_count = 0
+        self.acknowledged = False
+        self.chunks = [0, 0]
+        self.trains = []
+        self.by_number = {}
+        self.issues = set()
+
+    def observe(self, row):
+        kind = row["kind"]
+        if kind == "hello":
+            self.hello_count += 1
+            if self.hello_count > 1:
+                self.issues.add("multiple_hello")
+                return
+            seq = row.get("hello_seq")
+            if _uint(seq, 0xffffffff) and seq and _uint(row.get("epoch")):
+                self.hello_seq, self.epoch = seq, row["epoch"]
+            session = row.get("regulator_session")
+            if _uint(session, 0xffffffff) and session:
+                self.regulator_session = session
+            else:
+                self.issues.add("invalid_regulator_session")
+            return
+        if kind in {"hello_ack", "status", "command", "imager"} and row.get("epoch") != self.epoch:
+            self.issues.add("transport_epoch_mismatch")
+        if kind in {"command", "imager"} and not self.acknowledged:
+            self.issues.add("activity_before_hello_ack")
+        if kind == "hello_ack":
+            seq = row.get("hello_seq")
+            if self.acknowledged or not _uint(seq) or seq != self.hello_seq:
+                self.issues.add("unexpected_hello_ack")
+            else:
+                self.acknowledged = True
+        elif kind == "status":
+            # Comm.cpp emits queue depth in chunk 0 and X position in chunk 1.
+            depth, position = row.get("cmd_depth") is not None, type(row.get("X")) is int
+            if depth == position:
+                self.issues.add("unknown_status_chunk")
+            else:
+                self.chunks[int(position)] += 1
+        elif kind == "command":
+            self._command(row)
+        elif kind == "imager":
+            # Each nonzero trigger queues a BOTH train. Frame retries can
+            # trigger again, so count attempts rather than selected frames.
+            pairs = row.get("requested_droplet_count")
+            complete = (row["reason"] == "acknowledged" and row.get("trigger_high_ns") is not None
+                        and row.get("ack_seen_ns") is not None)
+            if not complete:
+                self.issues.add("unconfirmed_trigger")
+            if not _uint(pairs, 1):
+                self.issues.add("unknown_imaging_count")
+            elif pairs and row.get("trigger_high_ns") is not None:
+                self._train(None, pairs, False, complete)
+        elif kind == "fault" or (kind == "stage" and row["stage"] in {"failed", "cleanup_failed", "refused"}):
+            self.issues.add("interrupted")
+
+    def _train(self, number, pairs, tracked, complete):
+        if len(self.trains) >= 256:
+            self.issues.add("train_limit")
+            return
+        train = dict(command_number=number, pairs=pairs, tracked=tracked, completed=complete)
+        self.trains.append(train)
+        if number is not None:
+            self.by_number[number] = train
+
+    def _command(self, row):
+        name, event, number = row["command_type"], row["event"], row["command_number"]
+        if name != "DISPENSE":
+            if name.startswith("DISPENSE") and event == "sent":
+                self.issues.add("unsupported_dispense")
+            return
+        train = self.by_number.get(number)
+        if event == "sent":
+            pairs, tracked = row.get("pairs"), row.get("tracked")
+            if train or not number or not _uint(pairs, 1000) or not pairs or type(tracked) is not bool:
+                self.issues.add("ambiguous_dispense")
+            else:
+                self._train(number, pairs, tracked, False)
+        elif event == "completed":
+            if train is None or train["completed"]:
+                self.issues.add("unmatched_completion")
+            else:
+                train["completed"] = True
+        elif event in {"canceled", "requeued"}:
+            self.issues.add("interrupted_dispense")
+
+    def report(self, complete):
+        if not complete:
+            self.issues.add("incomplete_telemetry")
+        if not self.acknowledged:
+            self.issues.add("missing_confirmed_hello")
+        if not all(self.chunks):
+            self.issues.add("missing_status_chunk")
+        if any(not train["completed"] for train in self.trains):
+            self.issues.add("incomplete_train")
+        return dict(hello_seq=self.hello_seq, hello_count=self.hello_count, regulator_session=self.regulator_session,
+                    status_chunks=self.chunks,
+                    trains=self.trains, issues=sorted(self.issues))
+
+
 class _Replay:
     def __init__(self):
         self.rows = Counter()
@@ -385,6 +491,7 @@ def summarize(path, *, session=None):
     only individual observations are summarized, even in an intact prefix.
     """
     replay = _Replay()
+    binding = _RecorderBinding()
     path = Path(path)
     observed_session = dropped = None
     total = index = previous_at = 0
@@ -427,8 +534,12 @@ def summarize(path, *, session=None):
                     elif kind == "end":
                         _require(_uint(row["dropped"]))
                         dropped = row["dropped"]
+                    elif kind in {"hello", "hello_ack"}:
+                        replay.rows[kind] += 1
+                        binding.observe(row)
                     else:
                         replay.record(row)
+                        binding.observe(row)
                     index += 1
                     previous_at = row["t_ns"]
                 except (KeyError, RecursionError, ValueError):
@@ -456,5 +567,6 @@ def summarize(path, *, session=None):
     else:
         coverage = "complete"
     return dict(schema="telemetry-report-v1", session=observed_session, coverage=coverage, issues=issues,
+                recorder_binding=binding.report(coverage == "complete"),
                 sha256=digest.hexdigest() if digest is not None else None, rows=dict(replay.rows), dropped=dropped,
                 **replay.report(keep_intervals=coverage == "complete"))
