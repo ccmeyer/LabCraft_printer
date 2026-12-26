@@ -40,8 +40,12 @@ ATTENDED_PICKUP = "I authorize one attended Water96 setup, slot 1 pickup and ret
 ATTENDED_CALIBRATION = "I authorize one attended slot 1 Water96 pickup with 200 uL, imager calibration only, return and park without array printing on LC-001"
 ATTENDED_ARRAY = "I authorize one attended slot 1 Water96 pickup with 200 uL, imager calibration, one 96-well array with Pause and Resume, return and park on LC-001"
 WATER96_ACTIONS = ("attended-print", "attended-pickup", "attended-calibration", "attended-array")
-# Water96 uses the tracked Production build from 2e30cb53. The grant also binds the exact app HEAD.
-PRINT_IMAGE = "ca226aafe54094f5095d28a4edf03cb4d195c02e604c0d8e9c47d669f7822da9"
+# Water96 uses the Production build from 20d88956. Retain 2e30cb53 for release recovery.
+# This contract is also embedded in the remote worker without checkout imports.
+M56_IMAGE = "4a43a6b3e47b273169e29d291458c58e5f1da3cc1a95b0151ffa72a036a309b3"
+M56_STAMP = "Dec 25 2026 23:44:57"
+PRINT_IMAGE = M56_IMAGE
+LEGACY_PRINT_IMAGE = "ca226aafe54094f5095d28a4edf03cb4d195c02e604c0d8e9c47d669f7822da9"
 PRINT_CHECKOUT = "/home/labcraft/LabCraft_printer-dev"
 PRINT_PYTHON = "/home/labcraft/LabCraft_printer/env/bin/python"
 PRINT_BINDING = "/home/labcraft/.config/LabCraft/operator-print-fe439433.json"
@@ -297,10 +301,25 @@ def pressure_confirmation(count, reduced_home=False, staged_home=None):
     return f"I authorize {count} attended open-air 2104 trains on one image on LC-001"
 
 
-def check_print_binding(request, image, release_commit, release_image):
+def production_action(request):
+    action = request.get("action")
+    if action in WATER96_ACTIONS:
+        return action
+    if action == "safe-pilot":
+        if request.get("app_mcu_id"):
+            return "app-mcu"
+        if request.get("production_service_id"):
+            return "production-service"
+    return None
+
+
+def check_print_binding(request, image, release_commit, release_image, *, replay_array=False):
     """Apply the same Water96 binding before SSH and before the Pi accepts a session."""
+    recovery = request.get("action") == "restore-released" or (
+        replay_array and request.get("action") == "attended-array")
     if (request.get("workflow_config") != PRINT_BINDING or request.get("development_repo") != PRINT_CHECKOUT
-            or request.get("shared_python") != PRINT_PYTHON or image != PRINT_IMAGE):
+            or request.get("shared_python") != PRINT_PYTHON
+            or not (image == PRINT_IMAGE or (recovery and image == LEGACY_PRINT_IMAGE))):
         raise ValueError("Water96 requires the pinned Production image, app checkout and print fixture binding")
     if (request.get("released_tag") != "v1.3.1" or release_commit != INHIBITED_TAG_COMMIT
             or release_image != INHIBITED_RELEASE):
@@ -574,10 +593,11 @@ def check_stranded_array(report, *, archived_start=False):
         if steps[-1].get("reason") != IMAGER_TIMEOUT:
             raise ValueError("Missing failed pre-print Water96 session")
     stages = report["stages"]
+    recovery_images = (LEGACY_PRINT_IMAGE,) if archived_start else (LEGACY_PRINT_IMAGE, PRINT_IMAGE)
     if (report["action"] != "attended-array" or report["status"] != "failed"
             or trial["status"] != "failed" or "water96" in trial or "experiment" in trial
             or len(stages) != 1 or stages[0]["role"] != "candidate-1" or stages[0]["status"] != "passed"
-            or stages[0].get("cleanup_unverified") or stages[0]["artifact_sha256"] != PRINT_IMAGE
+            or stages[0].get("cleanup_unverified") or stages[0]["artifact_sha256"] not in recovery_images
             or stages[0]["safe_validation"]["profile"] != "SAFE" or stages[0]["safe_validation"]["status"] != "passed"
             or stages[0]["rom_identity"]["policy"] != LC001_WIRED_POLICY
             or stages[0]["rom_identity"]["predecessor_sha256"] != INHIBITED_RELEASE
@@ -1520,7 +1540,7 @@ def service_image_allowed(digest, *, inhibited_pair=False, c01=False):
         return INHIBITED_PARENT is not None and digest == INHIBITED_IMAGE
     # The passive suite may also qualify this exact Production-based bench build.
     return performance_image(digest) or digest in (
-        PRODUCTION_SERVICE_IMAGE, M1B_PRESSURE_IMAGE, REDUCED_HOME_IMAGE, *STAGED_IMAGES.values())
+        PRODUCTION_SERVICE_IMAGE, M56_IMAGE, M1B_PRESSURE_IMAGE, REDUCED_HOME_IMAGE, *STAGED_IMAGES.values())
 
 
 def check_pressure_profile(data, count, reduced_home=False, staged_home=None):
@@ -1562,6 +1582,7 @@ def check_pressure_profile(data, count, reduced_home=False, staged_home=None):
 
 
 def pilot_images(commits, read_image, release, *, single_candidate=False, pressure_freshness=False, production_service=False,
+                 production_action=None,
                  pressure_trains=None, reduced_home=False, staged_home=None, inhibited_pair=False, c01=False, c02=False, app_scope=None):
     if reserved_pair_image(hashlib.sha256(release).hexdigest()):
         raise ValueError("A reserved bench image cannot be a recovery release")
@@ -1590,7 +1611,16 @@ def pilot_images(commits, read_image, release, *, single_candidate=False, pressu
     for commit in commits:
         data = read_image(commit)
         digest = hashlib.sha256(data).hexdigest()
-        if b"begin v=5 id=" in data and not ((c01 or c02 or app_scope in APP_SCOPES) and digest == C01_IMAGE):
+        # Production shares the v5 export format with the restricted Pressure build.
+        if digest == M56_IMAGE:
+            if (production_action not in (*WATER96_ACTIONS, "app-mcu", "production-service")
+                    or production_service != (production_action == "production-service")
+                    or not single_candidate or pressure_freshness or pressure_trains is not None
+                    or inhibited_pair or c01 or c02 or app_scope is not None
+                    or hashlib.sha256(release).hexdigest() != INHIBITED_RELEASE
+                    or pilot_build_stamp(data) != M56_STAMP):
+                raise ValueError("M56 requires a dedicated Water96 or idle Production grant and v1.3.1 release")
+        elif b"begin v=5 id=" in data and not ((c01 or c02 or app_scope in APP_SCOPES) and digest == C01_IMAGE):
             raise ValueError(reserved_message(EXIT_REVIEW_BUILD[0]))
         if pressure_trains is not None:
             check_pressure_profile(data, pressure_trains, reduced_home, staged_home)
