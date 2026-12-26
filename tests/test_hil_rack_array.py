@@ -228,6 +228,19 @@ def water96_serial_run(rack_app, qtbot, tmp_path, experiment_model_factory, mach
     return run
 
 
+def start_water96_to_b6(run):
+    """Stop the memory peer before it reports any result for the seventh well."""
+    run.controller.print_array(evap_plate_dock_confirmed=True)
+    while run.queue and run.queue[0].kwargs.get("well_id") != "B6":
+        run.retire()
+    assert [credit[0] for credit, _ in run.credits] == [f"A{col}" for col in range(1, 7)]
+    assert len(run.dispatches) == 7
+    command = run.queue[0]
+    assert command.command_type == "DISPENSE" and command.param1 == 5
+    assert command.kwargs["well_id"] == "B6" and command.frame == run.dispatches[-1][0]
+    return command
+
+
 @pytest.mark.sil_lifecycle
 def test_water96_serial_credits(water96_serial_run, tmp_path, experiment_model_factory, request):
     """Exercise actual command encoding and progress writes against a memory-only peer."""

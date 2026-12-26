@@ -8,7 +8,7 @@ import pytest
 from hil_rack import PARK, deliver_status, machine, report_active_position
 from rack_transfer_helpers import rack_app
 from test_execution_dispense_recovery import _open
-from test_hil_rack_array import water96_serial_run
+from test_hil_rack_array import start_water96_to_b6, water96_serial_run
 from test_regulator_motion_recovery import _terminal
 from tools.qualification.hil.array_observer import snapshot
 from tools.qualification.hil.pass_capture import attach_capture
@@ -91,9 +91,7 @@ def test_water96_active_pause(water96_serial_run, rack_app, tmp_path, request, m
     trace = tmp_path / "active.jsonl"
     capture = attach_capture(run.controller, trace)
     request.addfinalizer(capture.close)
-    run.controller.print_array(evap_plate_dock_confirmed=True)
-    while run.queue and run.queue[0].kwargs.get("well_id") != "B6":
-        run.retire()
+    start_water96_to_b6(run)
     array = ArrayDriver(rack_app[0])
     # Bind the existing Qt Pause button and dialog to the serial controller for these clicks only.
     with monkeypatch.context() as patch:
