@@ -17,7 +17,8 @@ from tools import operator_print as printing
 from tools.qualification.hil import water96_design, water96_pickup
 from tools.qualification.hil.pass_capture import attach_capture
 from tools.qualification.hil.water96_calibration import verify_saved
-from tools.qualification.hil.water96_replay import replay_water96, verified_complete, verified_pause
+from tools.qualification.hil.water96_replay import replay_water96, verified_complete, verified_pause, verified_stop
+from tools.qualification.hil.water96_scenario import Water96Scenario, verify_scenario
 
 
 @pytest.mark.sil_lifecycle
@@ -66,6 +67,10 @@ def test_array_links_fresh_calibration_paused_credit_and_final_trace(
         if pause:
             snapshot, count = verified_pause(experiment, active)
             assert count == 48
+            assert verified_pause(experiment, active, 7) == (snapshot, count)
+            with pytest.raises(ValueError, match="credits"):
+                verified_pause(experiment, active, 49)
+            check_stopped_copy(tmp_path, snapshot, active, count)
             with pytest.raises(ValueError, match="completion"):
                 verified_complete(experiment, active)
             assert verified_pause(experiment, active) == (snapshot, count)
@@ -75,6 +80,11 @@ def test_array_links_fresh_calibration_paused_credit_and_final_trace(
     assert verified_complete(experiment, active) == experiment.get_execution_plan_snapshot()
     qtbot.waitUntil(evidence.verify_array, timeout=30000)
     assert trace.exists() and not partial.exists()
+    printed = dict(plan_id=active.plan_id, head_id=stock.printer_head_id, final_credits=96,
+                   pauses=[dict(requested=48, actual=count)], stop_after=None)
+    verify_scenario(Water96Scenario((48,)), printed, directory)
+    with pytest.raises(ValueError, match="head mismatch"):
+        verify_scenario(Water96Scenario((48,)), dict(printed, head_id="changed"), directory)
     with pytest.raises(ValueError, match="paused checkpoint"):
         evidence.receipt(47)
     receipt = evidence.receipt(48)
@@ -184,3 +194,23 @@ def test_attended_array_stops_with_partial_trace(qapp, tmp_path, monkeypatch, ma
     assert fields["observed"]["unavailable"] and fields["observed"]["observed_at_s"] > 0
     assert machine._dispense_capture is None
     assert trace.with_suffix(".partial").is_file() and not trace.exists()
+
+
+def check_stopped_copy(tmp_path, snapshot, active, count):
+    from ExecutionResumeStore import discard_pending_intents, save_execution_resume
+
+    _, doc, progress = snapshot.decode()
+    copy = SimpleNamespace(execution_plan_file_path=tmp_path / "plan-copy.json",
+                           execution_resume_file_path=tmp_path / "resume-copy.json",
+                           progress_file_path=tmp_path / "progress-copy.json")
+    copy.execution_plan_file_path.write_bytes(snapshot.plan)
+    copy.progress_file_path.write_bytes(snapshot.progress)
+    copy.execution_resume_file_path.write_bytes(snapshot.resume)
+    if doc.intents:
+        with pytest.raises(ValueError, match="Pending"):
+            verified_stop(copy, active, count)
+    stopped = discard_pending_intents(doc, [i.intent_id for i in doc.intents], progress_wells=progress)
+    save_execution_resume(copy.execution_resume_file_path, stopped)
+    saved, actual = verified_stop(copy, active, count)
+    assert actual == count and saved.progress == snapshot.progress
+    assert verified_stop(copy, active, count) == (saved, count)

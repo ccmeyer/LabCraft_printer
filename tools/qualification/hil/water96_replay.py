@@ -36,7 +36,10 @@ def _checkpoint(experiment, active_plan, *, completed, minimum_credits=48, stopp
     _check_threshold(minimum_credits)
     saved = snapshot(experiment)
     plan, doc, progress = saved.decode()
-    require(not doc.reviews and doc.state == ("printing" if doc.intents else "clean"),
+    if stopped:
+        require(not doc.intents and doc.state in ("paused", "clean")
+                and not doc.active_stock_id and not doc.printer_head_id, "Pending Water96 dispense after stop")
+    require(not doc.reviews and (stopped or doc.state == ("printing" if doc.intents else "clean")),
             "Unsettled Water96 checkpoint")
     expected = active_plan
     if completed:
@@ -54,8 +57,6 @@ def _checkpoint(experiment, active_plan, *, completed, minimum_credits=48, stopp
     require(drops > 0 and counts == [drops] * credited + [0] * (96 - credited)
             and (credited == 96 if completed else minimum_credits <= credited < 96),
             "Unexpected Water96 credits")
-    if stopped:
-        require(doc.state == "clean" and not doc.intents, "Pending Water96 dispense after stop")
     if doc.intents:
         require(doc.active_stock_id == stock.stock_id
                 and doc.printer_head_id == stock.printer_head_id
