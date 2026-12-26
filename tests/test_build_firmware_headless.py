@@ -15,6 +15,7 @@ SETTINGS = Path(".settings/language.settings.xml")
 ORIGINAL = b'<project env-hash="old"><language id="original"/></project>\n'
 COMMON = b"fw_build_info\0pressure_recovery_trace_custom\0"
 SWEEP = b"pressure_sweep_summary_s2301"
+TRACE = b"trace_2104=1"
 PROBE = b"pressure_session_probe"
 PERF = (b"[Perf] %u exit id=\0[Perf] %u request id=\0[Perf] %u read id=\0[Perf] %u reset id=\0[Perf] %u settle id=\0[Perf] %u outcome id=\0"
         b"[Perf] %u begin v=5 \0[Perf] %u reject id=\0[Perf] %u end id="
@@ -50,7 +51,7 @@ home = 'LC_PRESSURE_QUALIFICATION=2' in sys.argv
 limit = next((i for i in (3, 4) if 'LC_PRESSURE_QUALIFICATION=' + str(i) in sys.argv), None)
 marker = b'limit_2104=1;l_port=' + (b'1' if (limit == 3) != (mode == 'swap-limit') else b'0') if limit else b''
 pressure = home or limit or 'LC_PRESSURE_QUALIFICATION=1' in sys.argv
-perf = ('LC_PRESSURE_QUALIFICATION=1' in sys.argv) != (mode == 'swap-perf')
+perf = (not dev and not home and not limit) != (mode == 'swap-perf')
 if dev or pressure:
     (p / '.cproject').write_text('CubeIDE persisted the command line override')
 if mode == 'wrong-profile':
@@ -73,7 +74,8 @@ if mode == 'missing-visit':
 if mode == 'missing-windows':
     summary = summary.split(b'[Perf] %u peak %u')[0]
 image = {COMMON!r} + marker + ({SWEEP!r} if dev else b'')
-image += {PROBE!r} if dev or pressure and mode != 'ignored' else b''
+image += {TRACE!r} if dev or pressure or mode == 'unexpected-trace' else b''
+image += {PROBE!r} if (dev or pressure) and mode != 'ignored' or mode == 'unexpected-probe' else b''
 image += b'home_2104=1' if home != (mode == 'swap-home') else b''
 image += summary + (bytes(393216) if mode == 'oversize' else b'')
 out.write_bytes(b'junk' if mode == 'incomplete' else image)
@@ -94,7 +96,8 @@ out.write_bytes(b'junk' if mode == 'incomplete' else image)
     return project, run
 
 
-@pytest.mark.parametrize("mode", ["cache", "semantic", "failure", "stale", "incomplete", "wrong-profile"])
+@pytest.mark.parametrize("mode", ["cache", "semantic", "failure", "stale", "incomplete", "wrong-profile",
+                                  "partial-perf", "old-recorder", "unexpected-probe", "unexpected-trace"])
 def test_default_production_publishes_only_a_fresh_verified_build(builder, mode):
     project, run = builder
     if mode == "stale":
@@ -103,9 +106,11 @@ def test_default_production_publishes_only_a_fresh_verified_build(builder, mode)
     result = run(mode=mode)
     if mode in ("cache", "semantic"):
         assert result.returncode == 0, result.stdout + result.stderr
-        assert (project / PRODUCTION).read_bytes() == COMMON
+        assert (project / PRODUCTION).read_bytes() == COMMON + PERF
     else:
         assert result.returncode != 0
+        if mode in ("partial-perf", "old-recorder", "unexpected-probe", "unexpected-trace"):
+            assert "Linked diagnostic profile mismatch" in result.stderr
         assert (project / PRODUCTION).read_bytes() == b"previous Production"
     if mode == "semantic":
         assert 'id="edited"' in (project / SETTINGS).read_text()
@@ -119,14 +124,14 @@ def test_developer_gate_preserves_the_integration_image_and_project(builder):
     assert production.returncode == 0, production.stdout + production.stderr
     result = run("-DiagnosticsProfile", "Developer")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (project / DEVELOPER).read_bytes() == COMMON + SWEEP + PROBE
-    assert (project / PRODUCTION).read_bytes() == COMMON
-    assert (project / "Debug/LabCraft_firmware.bin").read_bytes() == COMMON
+    assert (project / DEVELOPER).read_bytes() == COMMON + SWEEP + TRACE + PROBE
+    assert (project / PRODUCTION).read_bytes() == COMMON + PERF
+    assert (project / "Debug/LabCraft_firmware.bin").read_bytes() == COMMON + PERF
     assert (project / ".cproject").read_bytes() == b""
     for mode in ("wrong-profile", "failure"):
         assert run("-DiagnosticsProfile", "Developer", mode=mode).returncode != 0
-        assert (project / DEVELOPER).read_bytes() == COMMON + SWEEP + PROBE
-        assert (project / PRODUCTION).read_bytes() == COMMON
+        assert (project / DEVELOPER).read_bytes() == COMMON + SWEEP + TRACE + PROBE
+        assert (project / PRODUCTION).read_bytes() == COMMON + PERF
 
 
 @pytest.mark.parametrize("filename", ["LABCRAFT_FIRMWARE.BIN", "../LabCraft_firmware.bin", "nested/image.bin"])
@@ -149,7 +154,7 @@ def test_pressure_profile_is_isolated_and_checked_before_publication(builder):
     for profile in ("Production", "Developer", "PressureHome", "PressureLimitPrint", "PressureLimitRefuel"):
         assert run("-DiagnosticsProfile", profile, mode="swap-perf").returncode != 0
     assert run(*args, "-ArtifactFileName", PRODUCTION.name).returncode != 0
-    assert (project / PRESSURE).read_bytes() == COMMON + PROBE + PERF
+    assert (project / PRESSURE).read_bytes() == COMMON + TRACE + PROBE + PERF
     assert (project / PRODUCTION).read_bytes() == b"previous Production"
     assert not (project / DEVELOPER).exists()
     assert (project / ".cproject").read_bytes() == b""
@@ -164,7 +169,7 @@ def test_reduced_home_profile_is_separate(builder):
         assert run("-DiagnosticsProfile", profile, mode="swap-home").returncode != 0
     assert run(*args, "-ArtifactFileName", PRESSURE.name).returncode != 0
     assert run("-DiagnosticsProfile", "Pressure", "-ArtifactFileName", "LabCraft_firmware_pressure_home.bin").returncode != 0
-    assert (project / PRESSURE.with_name("LabCraft_firmware_pressure_home.bin")).read_bytes() == COMMON + PROBE + b"home_2104=1"
+    assert (project / PRESSURE.with_name("LabCraft_firmware_pressure_home.bin")).read_bytes() == COMMON + TRACE + PROBE + b"home_2104=1"
     assert not (project / PRESSURE).exists()
     assert (project / PRODUCTION).read_bytes() == b"previous Production"
 
@@ -179,7 +184,7 @@ def test_limit_profile_requires_correct_channel_and_own_path(builder, channel, p
     assert run(*args, mode="swap-limit").returncode != 0
     assert run(*args, "-ArtifactFileName", PRESSURE.name).returncode != 0
     assert run("-DiagnosticsProfile", "Pressure", "-ArtifactFileName", output.name).returncode != 0
-    assert (project / output).read_bytes() == COMMON + f"limit_2104=1;l_port={port}".encode() + PROBE
+    assert (project / output).read_bytes() == COMMON + f"limit_2104=1;l_port={port}".encode() + TRACE + PROBE
     assert not (project / PRESSURE).exists()
     assert (project / PRODUCTION).read_bytes() == b"previous Production"
 
@@ -189,5 +194,5 @@ def test_explicit_production_comparison_stays_external(builder, tmp_path):
     external = tmp_path / "separate comparison"
     result = run("-DiagnosticsProfile", "Production", "-ProductionBuildDirectory", external)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (external / "artifacts/LabCraft_firmware_production.bin").read_bytes() == COMMON
+    assert (external / "artifacts/LabCraft_firmware_production.bin").read_bytes() == COMMON + PERF
     assert (project / PRODUCTION).read_bytes() == b"previous Production"

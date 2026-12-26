@@ -146,28 +146,30 @@ $imageBytes = [IO.File]::ReadAllBytes($bin.FullName)
 if ($imageBytes.Length -gt 384KB) { throw "Image exceeds the 384 KiB application partition." }
 if ($Config -eq "Debug") {
   $imageText = [Text.Encoding]::ASCII.GetString($imageBytes)
+  $recorder = $DiagnosticsProfile -in @("Production", "Pressure")
   if (!$imageText.Contains("fw_build_info") -or !$imageText.Contains("pressure_recovery_trace_custom") -or
       $imageText.Contains("pressure_sweep_summary_s2301") -ne $developer -or
       $imageText.Contains("[Perf] %u begin v=2 ") -or
       $imageText.Contains("[Perf] %u begin v=3 ") -or
       $imageText.Contains("[Perf] %u begin v=4 ") -or
-      $imageText.Contains("[Perf] %u begin v=5 ") -ne ($DiagnosticsProfile -eq "Pressure") -or
-      $imageText.Contains("[Perf] %u exit id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
-      $imageText.Contains("[Perf] %u request id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
-      $imageText.Contains("[Perf] %u read id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
-      $imageText.Contains("[Perf] %u reset id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
-      $imageText.Contains("[Perf] %u settle id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
-      $imageText.Contains("[Perf] %u outcome id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
-      $imageText.Contains("[Perf] %u vent id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
-      $imageText.Contains("[Perf] %u visit id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
-      $imageText.Contains("[Perf] %u reject id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
-      $imageText.Contains("[Perf] %u peaks pairs=") -ne ($DiagnosticsProfile -eq "Pressure") -or
-      $imageText.Contains("[Perf] %u peak %u id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
-      $imageText.Contains("[Perf] %u end id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
+      $imageText.Contains("[Perf] %u begin v=5 ") -ne $recorder -or
+      $imageText.Contains("[Perf] %u exit id=") -ne $recorder -or
+      $imageText.Contains("[Perf] %u request id=") -ne $recorder -or
+      $imageText.Contains("[Perf] %u read id=") -ne $recorder -or
+      $imageText.Contains("[Perf] %u reset id=") -ne $recorder -or
+      $imageText.Contains("[Perf] %u settle id=") -ne $recorder -or
+      $imageText.Contains("[Perf] %u outcome id=") -ne $recorder -or
+      $imageText.Contains("[Perf] %u vent id=") -ne $recorder -or
+      $imageText.Contains("[Perf] %u visit id=") -ne $recorder -or
+      $imageText.Contains("[Perf] %u reject id=") -ne $recorder -or
+      $imageText.Contains("[Perf] %u peaks pairs=") -ne $recorder -or
+      $imageText.Contains("[Perf] %u peak %u id=") -ne $recorder -or
+      $imageText.Contains("[Perf] %u end id=") -ne $recorder -or
       $imageText.Contains("home_2104=1") -ne $reducedHome -or
       $imageText.Contains("limit_2104=1") -ne ($limitPrint -or $limitRefuel) -or
       $imageText.Contains("limit_2104=1;l_port=1") -ne $limitRefuel -or
       $imageText.Contains("limit_2104=1;l_port=0") -ne $limitPrint -or
+      $imageText.Contains("trace_2104=1") -ne ($developer -or $pressure) -or
       $imageText.Contains("pressure_session_probe") -ne ($developer -or $pressure)) {
     throw "Linked diagnostic profile mismatch. Artifact was not copied."
   }
