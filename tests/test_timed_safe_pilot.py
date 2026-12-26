@@ -195,6 +195,46 @@ def test_invalid_hardware_evidence_never_counts_as_benchmark(campaign, change):
     assert campaign.run() == 2 and "comparison" not in campaign.result()
 
 
+@pytest.mark.parametrize("option,suite,checks", [
+    ("--production-service-candidate", runner.production_service.SUITE, runner.production_service.CASES),
+    ("--app-mcu-candidate", runner.app_mcu_report.SUITE,
+     (runner.app_mcu_report.RECONNECT, runner.app_mcu_report.CLEAR)),
+    ("--pressure-candidate", None, ()),
+    ("--motion-candidate", None, ()),
+])
+def test_timed_m56_admission_before_dispatch(tmp_path, monkeypatch, capsys, option, suite, checks):
+    # Use the actual timed entry point and the shared image policy, including the v5 marker.
+    head = "a" * 40
+    candidate = b"[Perf] %u begin v=5 id=" + runner.contract.M56_STAMP.encode() + b"\0"
+    release = runner.contract.INHIBITED_RELEASE_STAMP.encode() + b"\0"
+    digest = hashlib.sha256(candidate).hexdigest()
+    monkeypatch.setattr(runner.contract, "M56_IMAGE", digest)
+    monkeypatch.setattr(runner.contract, "INHIBITED_RELEASE", hashlib.sha256(release).hexdigest())
+    monkeypatch.setattr(runner.wired, "RELEASE", runner.contract.INHIBITED_RELEASE)
+
+    def git_text(root, command, *args):
+        if command == "rev-parse" and args == (runner.RELEASE_TAG + "^{commit}",):
+            return runner.RELEASE_COMMIT
+        return "" if command == "diff" else head
+
+    monkeypatch.setattr(runner.firmware, "_git_text", git_text)
+    monkeypatch.setattr(runner.firmware, "_git_bytes", lambda root, ref: candidate if ref.startswith(head + ":") else release)
+    monkeypatch.setattr(runner, "execute", lambda *a, **kw: pytest.fail("unexpected dispatch"))
+    args = ["--pi-host", "offline.invalid", "--run-id", str(uuid4()), "--output-root", str(tmp_path), option, head]
+    code = runner.main([*args, "--dry-run"])
+    output = capsys.readouterr()
+    if suite is None:
+        assert code == 1 and "dedicated Water96 or idle Production" in output.err
+        return
+    assert code == 0, output.err
+    plan = json.loads(output.out)
+    assert plan["suite"] == suite and plan["images"][0]["sha256"] == digest
+    assert plan["sequence"] == ["candidate SAFE", *checks, "same-image SAFE witness", "release SAFE"]
+    assert runner.main([*args, "--execute", "--operator", "offline", "--expires-utc",
+                        (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()]) == 1
+    assert "fresh attended" in capsys.readouterr().err
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell wrapper")
 def test_powershell_argument_transport_offline(tmp_path):
     key = str(uuid4())

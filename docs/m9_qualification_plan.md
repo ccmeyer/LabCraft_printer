@@ -84,23 +84,16 @@ Keep the old controller and artifacts with their existing receipts for
 recovery. No publication, deployment, flash or physical result follows
 from a successful preview.
 
-For the next attended block start with F01, then F02. Preview each
-inhibited operation locally using the intended clean Windows revision,
-a new UUID per preview and an absolute external `$evidence` path.
+For the next attended block start with F01, then F02. Preview both
+inhibited operations through the timed runner using the intended clean
+Windows revision, a new UUID per preview and an absolute external
+`$evidence` path. Check that each preview selects the matching suite,
+the pinned image, the same-image SAFE witness and release SAFE.
 
 ```powershell
-$preview = @{
-    Action = 'Safe-Pilot'
-    PiHost = 'offline.invalid'
-    OutputRoot = $evidence
-    CandidateCommit = @((git rev-parse HEAD))
-    ReleasedTag = 'v1.3.1'
-    PilotMachineUuid = '29e9ecec-9fed-48e4-be7d-69d8e40bdea7'
-    BenchMode = $true
-    DryRun = $true
-}
-.\tools\run_pi_development_firmware.ps1 @preview -ProductionServiceId ([guid]::NewGuid().ToString())
-.\tools\run_pi_development_firmware.ps1 @preview -AppMcuId ([guid]::NewGuid().ToString())
+$candidate = git rev-parse HEAD
+.\env\Scripts\python.exe -B tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --production-service-candidate $candidate --output-root $evidence --dry-run
+.\env\Scripts\python.exe -B tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --app-mcu-candidate $candidate --output-root $evidence --dry-run
 ```
 
 Before each physical run verify the selected revision and fixture, obtain

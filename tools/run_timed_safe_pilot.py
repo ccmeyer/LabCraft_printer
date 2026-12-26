@@ -622,8 +622,8 @@ def main(argv=None):
     candidates.add_argument("--c04-candidate", help="One monitored v5 200-pair command after reviewed C03")
     candidates.add_argument("--c02-candidate", help="One attended open-air C02 at the reviewed Pressure v5 bench HEAD")
     candidates.add_argument("--inhibited-pair-candidate", help="Two motor-inhibited suites on the reviewed Pressure v3 bench HEAD only.")
-    candidates.add_argument("--production-service-candidate", help="Exact HEAD carrying a pinned Production or Pressure image for passive service checks")
-    candidates.add_argument("--app-mcu-candidate", help="Exact reviewed HEAD for the attended app transport suite")
+    candidates.add_argument("--production-service-candidate", help="Exact HEAD for inhibited service checks, including M56 Production (F01)")
+    candidates.add_argument("--app-mcu-candidate", help="Exact HEAD for inhibited app reconnect, WAIT and Clear, including M56 Production (F02)")
     candidates.add_argument("--pressure-candidate", help="Exact reviewed HEAD for the count-only sensor diagnostic")
     candidates.add_argument("--envelope-candidate", help="Exact Production candidate for attended 2019")
     candidates.add_argument("--motion-candidate", help="Exact reviewed HEAD for attended head-free 2002")
@@ -666,6 +666,9 @@ def main(argv=None):
             raise ValueError("A fresh attended app-to-MCU fixture confirmation is required")
         if args.production_service_candidate and args.execute and args.attended_confirmation != contract.PRODUCTION_SERVICE_CONFIRMATION:
             raise ValueError("A fresh attended passive Production fixture confirmation is required")
+        # Capture the explicit idle suite before other qualification plans reuse the service runner.
+        production_action = ("production-service" if args.production_service_candidate else
+                             "app-mcu" if args.app_mcu_candidate else None)
         c01 = args.c01_candidate is not None
         c02 = args.c02_candidate is not None
         app_scope, qualified_app = _qualification_app(args)
@@ -718,6 +721,7 @@ def main(argv=None):
             raise ValueError("A separate attended grant is required for this app pressure case")
         candidate = qualified_app or args.c02_candidate or args.app_candidate or args.envelope_candidate or args.production_service_candidate or args.motion_candidate or args.app_mcu_candidate or args.open_air_candidate or args.pressure_candidate
         images = (firmware.local_pilot_images([candidate], RELEASE_TAG, head, single_candidate=True,
+                                              production_action=production_action,
                                               production_service=bool(args.production_service_candidate),
                                               inhibited_pair=bool(args.inhibited_pair_candidate), c01=c01, c02=c02, app_scope=app_scope,
                                               pressure_trains=args.pressure_trains if args.open_air_candidate else None,
