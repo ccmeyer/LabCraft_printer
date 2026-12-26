@@ -13,7 +13,7 @@ from tools.hil_pilot_contract import LC001_UART
 from tools.qualification.hil import water96_array
 from tools.qualification.hil.array_observer import snapshot
 from tools.qualification.hil.water96_design import install_water96
-from tools.qualification.hil.water96_pickup import install_pickup
+from tools.qualification.hil.water96_pickup import _Pickup, install_pickup
 from tools.qualification.hil.water96_scenario import Water96Scenario, verify_scenario, well_threshold
 
 
@@ -102,6 +102,21 @@ def test_array_requires_calibration():
         install_pickup(None, None, None, None, None, printing=True)
 
 
+@pytest.mark.parametrize("simulated,stopping,state,clear,intent", [
+    (False, True, "stop_requested", "pending", "safe_stop_boundary"),
+    (True, False, "stop_requested", "pending", "safe_stop_boundary"),
+    (True, True, "resume_ready", "pending", "safe_stop_boundary"),
+    (True, True, "stop_requested", "uncertain", "safe_stop_boundary"),
+    (True, True, "stop_requested", "pending", "array_terminal"),
+])
+def test_only_expected_simulator_clear_can_be_pending(simulated, stopping, state, clear, intent):
+    controller = SimpleNamespace(get_queue_clear_state=lambda: dict(state=clear, intent=intent),
+                                 get_array_run_state=lambda: state)
+    session = SimpleNamespace(simulation=simulated, array=SimpleNamespace(stopping=stopping),
+                              controller=controller)
+    assert not _Pickup._expected_queue_clear(session)
+
+
 @pytest.mark.sil_lifecycle
 @pytest.mark.parametrize("rack_app", [10.0], indirect=True, ids=["qt"])
 @pytest.mark.parametrize("fault,scenario", [
@@ -124,6 +139,21 @@ def test_attended_water96_pass(rack_app, qtbot, experiment_model_factory, monkey
     pause = view.connection_widget.pause_machine_button
     start = view.well_plate_widget.start_print_array_button
     actions = []
+    stop_checks = []
+    if scenario and scenario.stop_after and not fault:
+        clear = machine.clear_command_queue
+
+        def clear_with_tick(handler=None):
+            def finish(result):
+                # The simulator defers confirmation. Exercise a supervisor tick first.
+                pending = ctrl.get_queue_clear_state()
+                session.tick()
+                stop_checks.append((pending["state"], pending["intent"], start.text(), session.stop_reason))
+                handler(result)
+
+            return clear(handler=finish)
+
+        monkeypatch.setattr(machine, "clear_command_queue", clear_with_tick)
     if fault == "guarded":
         def delayed(action, apply, delay_ms):
             # Acknowledge submission now, change the simulated transport on a later Qt turn.
@@ -215,6 +245,8 @@ def test_attended_water96_pass(rack_app, qtbot, experiment_model_factory, monkey
     assert not errors, errors
     assert "evaporation plate" in observations[0] and "96" in observations[0]
     records = dict(stages)
+    if scenario and scenario.stop_after and not fault:
+        assert stop_checks == [("pending", "safe_stop_boundary", "Stop Pending", None)]
     if fault == "guarded":
         assert actions == [records["prepared"]["plan_id"], "preflight delivery", "start", "dock delivery",
                            "start delivery", "pause", "pause requested", "pause applied",

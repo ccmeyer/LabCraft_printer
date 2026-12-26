@@ -237,6 +237,16 @@ class _Pickup(QObject):
         finally:
             self.advancing = False
 
+    def _expected_queue_clear(self):
+        clear = self.controller.get_queue_clear_state()
+        if clear["state"] == "idle":
+            return True
+        # The simulator posts its confirmation on a later Qt turn. Stop After
+        # Well still waits for resume_ready and verifies the saved checkpoint.
+        return (self.simulation is True and self.array is not None and self.array.stopping
+                and self.controller.get_array_run_state() == "stop_requested"
+                and clear["state"] == "pending" and clear.get("intent") == "safe_stop_boundary")
+
     def check(self):
         _require(not self.must_stop() and self.view.isEnabled(), "Session expired or revoked")
         _require(not self.unexpected_dialog, self.unexpected_dialog)
@@ -266,7 +276,7 @@ class _Pickup(QObject):
         else:
             _require(not self.model.paused and not self.model.transport_paused
                      and self.controller.get_array_run_state() == "idle", "Printer interrupted or requires recovery")
-        _require(self.controller.get_queue_clear_state()["state"] == "idle"
+        _require(self._expected_queue_clear()
                  and self.controller.get_xy_motion_recovery_state() == "idle"
                  and not getattr(self.machine, "regulator_motion_fault", None)
                  and not getattr(self.machine, "_transport_fault_report", None),
