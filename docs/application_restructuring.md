@@ -75,6 +75,51 @@ and its saved plan, never these simulated settings or counts.
 )
 ```
 
+#### Offline Water96 scenarios
+
+Use the [simulated window test](../tests/test_water96_array.py) to exercise
+the existing setup, pickup, imager, Start, return, Home Position and
+Disconnect controls. Run from a Windows worktree with its own environment.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @(
+    '-q', '--run-sil-lifecycle', 'tests/test_water96_array.py',
+    'tests/test_water96_scenario.py', 'tests/test_water96_array_evidence.py'
+)
+```
+
+For a shorter run, keep only the first test file and add
+`'-k', 'uninterrupted or selected or multiple or stop'` to the argument
+array. The stop selection also exercises a changed checkpoint.
+
+| Simulation | Argument to `install_pickup` with calibration and printing enabled |
+| --- | --- |
+| Continuous | `scenario=Water96Scenario()` |
+| Pause after B3 is credited | `scenario=Water96Scenario(pauses=(well_threshold("B3"),))` |
+| Pause and resume three times | `scenario=Water96Scenario(pauses=(16, 52, 80))` |
+| Stop After Well and deliberately Resume Print | `scenario=Water96Scenario(stop_after=24)` |
+
+Import both helpers from [water96_scenario](../tools/qualification/hil/water96_scenario.py).
+The trigger is a **minimum completed count** in alternating row order.
+B3 is the tenth well. A dispense in progress can settle before the hold.
+Read both `requested` and `actual` in the test's `water96-scenario.json`
+under the runner's temporary pytest directory. An actual count of 11 for
+a request at 10 records a later hold. It cannot prove a pause inside B3.
+Thresholds run from 1 through 95. Pauses must increase and a stop uses a
+separate run. If one pause already reached the next threshold, the driver
+refuses to report two distinct pauses there.
+
+The driver checks the saved boundary before continuing. Stop After Well
+must reach Resume Print with no pending dispense. A changed checkpoint
+blocks continuation. The tests compare actual button presses, executed
+wells, completion, return and reopened progress. The summary alone cannot
+prove the command sequence, valve timing or delivery.
+
+Supplying a scenario requires the app simulator. Omitting it retains the
+original one-Pause workflow after at least 48 credits, including its
+separate attended receipt checks. No simulator schedule grants access to
+the printer. See [which qualification checks remain](m9_qualification_plan.md#choosing-the-next-check).
+
 **Wider release scope.** Reuse matched results across the [reliability
 matrix](tmc2208_production_reliability_plan.md#qualification-matrix).
 The review at `9934e9d9` (`docs/m9c2_release_scope.csv`) classified 47 of

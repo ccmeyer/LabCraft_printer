@@ -6,22 +6,67 @@ requirement. Each row gives the prior evidence, remaining work, fixture,
 proposed minimum sample, test route, acceptance criteria and records to keep.
 Multiple rows share each printer session.
 
-**Recommendation.** Let the HIL task finish HIL-6E.3. Use its four exact
-workloads once where the evidence matches. Build the remaining cases around
-the production application and independent observations. Retain the two
-existing single-port staging profiles. Finish on the exact Production bytes
-with a loaded plate. No new MCU sequence is proposed for implementation now.
+## Choosing the next check
 
-**M9B.4 review hold.** Keep B08 open pending independent verification
-of [truncated receipt handling](m9b4_review.md) at `f8f66ddd`. The local
-HIL-6F replay passed all 160 cases under the approved
-[M9B.2 release conditions](m9b2_review.md#release-conditions). Stop before
-further M9C work or integration. See the [operator workflow and C03 evidence](m9b3_review.md)
-and [B14 handoff](m9b_hil_handoff.md).
-HIL-6E.3a and the active portion of .3b have owner acceptance.
-The .3c startup archive passed offline review for the measured bench pair.
-Retain the earlier first-SAFE timing flags. C04 and independent electrical
-measurements remain open.
+Join the [evidence review](m9_qualification_evidence.csv) to the original
+matrix by ID. It preserves the [reviewed priorities](application_restructuring.md#water96-evidence-m41)
+from `9934e9d9`, including provisional D03, and identifies the **next
+action** for each case. The
+existing acceptance gates, sample requirements and original verdicts still
+apply. A reference locates the procedure, test or prior decision. It does
+not certify that a test ran on the final candidate.
+
+| Next action | Cases | Decision |
+| --- | ---: | --- |
+| Offline | 15 | Check the selected revision with host, simulated, saved-data or fake-link tests first. |
+| Review | 12 | Compare the scope and original verdict of each record. Some reviews depend on future recordings. Collect only missing evidence. |
+| Bench | 20 | A physical observation is still needed. One compatible session can cover several cases. |
+| Conditional | 1 | E05 depends on the observed origin and any change to the reduced path. |
+| Deferred | 1 | C05 remains outside the approved measurement scope. |
+
+The development baseline for this review is `a7f0370a`. Its Production
+image (`ca226aaf`) matches the attended `10bdb59d` trial. Session
+`c16de2c1-c9e9-4729-a241-40fc65e039bc` recorded 96 distinct wells,
+960 credited drops and one Pause and Resume after 48 credits. Both SAFE
+reports passed 30/30. The first paused status showed XY after H1. This
+supports the tested workflow but leaves mid-dispense timing, uninterrupted
+G01 and independent liquid measurements open. The [B08 verification](hil_6f2_integration.md)
+resolved the historical M9B.4 verification hold on its tested revision.
+
+### Before allocating bench time
+
+1. Rehearse [Water96 controls](application_restructuring.md#offline-water96-scenarios)
+   in Qt. Use the [tracked serial cases](../tools/qualification/hil/coverage.md#tracked-dispense-and-restart-tests)
+   for exact receipt boundaries and a fresh model to check saved progress.
+   Keep missing, contradictory or ambiguous delivery blocked. Preserve both
+   the original failure and any later recovery outcome.
+2. Match the [Pressure v5 evidence](hil_9s_tracked_resources.md#preceding-dry-evidence)
+   for C01–C04 and D01–D03 to its actual image and workload. Function
+   accepted with timing exceptions remains limited to that decision.
+   [D04](hil_10p_water_pilot.md) needs a fresh review before any staging.
+   Its source check still requires the `4853f71f` app tree and the firmware
+   tree at `3b7358cb` apart from the image. At `a7f0370a` the app differs in
+   53 files and the firmware guidance file differs. The helper Git blob
+   still matches. Later LC-001 sessions also intervened in the required
+   [D03 history](hil_10p_water_pilot.md#after-the-hil-10r-refusal).
+   Reconcile the exact current sources, recipe, helper, boot, journal and
+   recovery records. Keep admission closed pending review.
+3. For [D04 and D05](hil_10h_water_run_sheet.md) plan the normal Water head,
+   slot 1, 200 µL and shallow 384-well plate with calibrated geometry. Use the
+   separate v5 recorder and CP2102 for runtime measurements. Couple task
+   coverage and history traffic to the four allocations. Compare with F03
+   and F04 on Production using matched inputs. Production status cannot
+   establish task stack minima. Do not add live UART traffic for this review.
+4. Establish independent per-port switch, direction, step, travel and vent
+   observations for E. Review both extent fixtures and the two staged
+   profiles separately. Establish observable interruption boundaries and a
+   benign fault method for F05–F08 before scheduling them. Without these,
+   leave the physical claim open. A simulated reset supplies no live reset
+   authority. Agree the per-well reference, uncertainty and limits for G01
+   before printing. Reuse the uninterrupted run for G02 where observable.
+5. Keep [session close and owner disposition](#evidence-and-handoff) distinct
+   from [release qualification](release_process.md#release-test-coverage).
+   The final pairing, supported envelope and release decision remain open.
 
 ## Scope and evidence credit
 
@@ -88,6 +133,9 @@ and letters S, T, M, L, P, K and R refer to the acceptance gates below.
 | Upgrade and interrupted package rollback | B13 covers file compatibility | M10 only, outside M9 |
 
 ## Proposed stages and campaign order
+
+The original strategy below describes the proposed order. For later
+revisions and carry-forward decisions, use the [evidence review](#choosing-the-next-check).
 
 | Stage | Work and exit decision |
 | --- | --- |
