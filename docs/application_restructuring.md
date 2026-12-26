@@ -150,6 +150,32 @@ these focused offline cases.
   calibration history after return, park, disconnect and reopen. Read
   `water96-reload.json` and `water96-replacement.json` for the actual split.
 
+#### Offline Water96 interruption and restart
+
+These cases start with six credited wells and a tracked five-pair request
+for B6. Use the memory-only serial peer and temporary experiments.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @(
+    '-q', '--run-sil-lifecycle', 'tests/test_water96_reset_hold.py',
+    'tests/test_water96_review_resume.py', 'tests/test_water96_completion_restart.py'
+)
+```
+
+| Interruption | Expected result after opening the saved experiment |
+| --- | --- |
+| [Reset while dispensing](../tests/test_water96_reset_hold.py) | Without a terminal result, or with an incomplete valve pair, B6 remains on hold. The six earlier credits survive. Late success from the previous session cannot authorize review or Start. |
+| [Two completed pairs](../tests/test_water96_review_resume.py) | A restart before verification keeps the hold. After verification the Qt review offers two pairs. Cancel preserves the files. Approval credits them once without printing. A separate Resume Print sends three pairs to B6 and five to each of the other 89 wells. |
+| [Interrupted completion write](../tests/test_water96_completion_restart.py) | Before the checkpoint commits, even five saved drops cannot authorize a retry. After it commits, B6 is complete and B5 still needs five drops. |
+
+The runner writes `water96-hold-*.json`, `water96-reviewed.json` and
+`water96-completion-*.json` in the corresponding temporary test directories.
+The tests inject reset reports and host write errors, reopen the files in
+fresh models and use simulated machine readiness. The reviewed case checks
+each resumed frame against the outstanding count and replays its receipt.
+These tests cannot establish physical reset behavior or liquid delivery.
+For an actual interruption follow [print recovery](print_recovery.md#review-an-interrupted-plate).
+
 **Wider release scope.** Reuse matched results across the [reliability
 matrix](tmc2208_production_reliability_plan.md#qualification-matrix).
 The review at `9934e9d9` (`docs/m9c2_release_scope.csv`) classified 47 of
