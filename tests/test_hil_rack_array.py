@@ -208,15 +208,12 @@ def test_water_round_trip(rack_run, profile, bounds, experiment_model_factory, p
     check_after_return(experiment_model_factory, run.experiment, saved)
 
 
-@pytest.mark.sil_lifecycle
-def test_water96_serial_credits(rack_app, qtbot, tmp_path, experiment_model_factory, machine, fake_serial_main, request):
-    """Exercise actual command encoding and progress writes against a memory-only peer."""
+@pytest.fixture
+def water96_serial_run(rack_app, qtbot, tmp_path, experiment_model_factory, machine, fake_serial_main, request):
     from hil_rack import capture_rack
     from test_array_positioning import launch_for_stock
     from test_execution_two_stock_workflow import _reload
     from test_import_apply_transaction import calibrate_water96, import_water96
-    from tools.qualification.hil.pass_capture import attach_capture
-    from tools.qualification.hil.water96_replay import replay_water96
 
     imported = import_water96(rack_app, qtbot, tmp_path)
     source = rack_app[0].model.experiment_model
@@ -228,6 +225,18 @@ def test_water96_serial_credits(rack_app, qtbot, tmp_path, experiment_model_fact
     run.mm.print_pulse_width = 1800
     run.head.target_droplet_volume = stock.effective_volume_nL
     load_water(run)
+    return run
+
+
+@pytest.mark.sil_lifecycle
+def test_water96_serial_credits(water96_serial_run, tmp_path, experiment_model_factory, request):
+    """Exercise actual command encoding and progress writes against a memory-only peer."""
+    from tools.qualification.hil.pass_capture import attach_capture
+    from tools.qualification.hil.water96_replay import replay_water96
+
+    run = water96_serial_run
+    controller, experiment = run.controller, run.experiment
+    stock, = experiment.get_execution_plan_snapshot().stocks
     trace = tmp_path / "water96.jsonl"
     capture = attach_capture(controller, trace)
     request.addfinalizer(capture.close)

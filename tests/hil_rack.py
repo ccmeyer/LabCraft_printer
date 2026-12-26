@@ -133,9 +133,9 @@ class RackRun:
                            **self.position, __host_rx_monotonic_ns=time.monotonic_ns(), **fields)
         deliver_status(self.board, status)
 
-    def retire(self, *, pause=False, duplicate=False):
+    def retire(self, *, pause=False, duplicate=False, watermark=False):
         cmd = self.queue[0]
-        assert cmd.status in ("Sent", "Accepted") and cmd.frame in self.wire.writes
+        assert cmd.status in ("Sent", "Accepted", "Executing") and cmd.frame in self.wire.writes
         assert cmd.command_number == self.last + 1
         kind = cmd.command_type
         if cmd.status == "Sent":
@@ -153,7 +153,7 @@ class RackRun:
                                requested=count, counts=(count,) * 4)
             self.receipts.append(receipt)
         for _ in range(2 if duplicate else 1):
-            self.report(receipt, Transport_paused=int(pause), Pause_watermark_reached=0)
+            self.report(receipt, Transport_paused=int(pause or watermark), Pause_watermark_reached=int(watermark))
         return kind
 
     def drain(self):
