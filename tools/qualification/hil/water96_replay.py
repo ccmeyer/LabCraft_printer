@@ -28,7 +28,12 @@ _WELLS = tuple(f"{row}{col}" for i, row in enumerate("ABCDEFGHIJKLMNOP")
                for col in (range(6, 0, -1) if i % 2 else range(1, 7)))
 
 
-def _checkpoint(experiment, active_plan, *, completed):
+def _check_threshold(value):
+    require(type(value) is int and 1 <= value < len(_WELLS), "Expected 1 to 95 completed Water96 credits")
+
+
+def _checkpoint(experiment, active_plan, *, completed, minimum_credits=48, stopped=False):
+    _check_threshold(minimum_credits)
     saved = snapshot(experiment)
     plan, doc, progress = saved.decode()
     require(not doc.reviews and doc.state == ("printing" if doc.intents else "clean"),
@@ -47,8 +52,10 @@ def _checkpoint(experiment, active_plan, *, completed):
     counts = [progress[w]["reagents"][stock.stock_id]["added_droplets"] for w in _WELLS]
     credited = counts.count(drops)
     require(drops > 0 and counts == [drops] * credited + [0] * (96 - credited)
-            and (credited == 96 if completed else 48 <= credited < 96),
+            and (credited == 96 if completed else minimum_credits <= credited < 96),
             "Unexpected Water96 credits")
+    if stopped:
+        require(doc.state == "clean" and not doc.intents, "Pending Water96 dispense after stop")
     if doc.intents:
         require(doc.active_stock_id == stock.stock_id
                 and doc.printer_head_id == stock.printer_head_id
@@ -63,9 +70,16 @@ def _checkpoint(experiment, active_plan, *, completed):
     return saved, plan, credited
 
 
-def verified_pause(experiment, active_plan):
+def verified_pause(experiment, active_plan, minimum_credits=48):
     """Compare two settled snapshots across the pause before allowing Resume."""
-    saved, _, count = _checkpoint(experiment, active_plan, completed=False)
+    saved, _, count = _checkpoint(experiment, active_plan, completed=False, minimum_credits=minimum_credits)
+    return saved, count
+
+
+def verified_stop(experiment, active_plan, minimum_credits):
+    """A stopped array must have cleared all queued dispense intents."""
+    saved, _, count = _checkpoint(experiment, active_plan, completed=False,
+                                  minimum_credits=minimum_credits, stopped=True)
     return saved, count
 
 
