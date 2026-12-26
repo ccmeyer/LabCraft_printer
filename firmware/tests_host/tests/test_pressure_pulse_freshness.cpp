@@ -6,6 +6,7 @@
 #include "PressureCadence.h"
 #include "PressureQualification.h"
 #include "PressurePerformance.h"
+#include "DiagnosticSnapshot.h"
 #include "PressureRejection.h"
 #include "DiagnosticResultEmitter.h"
 #include <initializer_list>
@@ -13,6 +14,52 @@
 #include "PressureLimitTrial.h"
 
 TEST_GROUP(PressureResponse) {};
+
+TEST(PressureResponse, DiagnosticResetOnlyMovesTheWindow) {
+  using namespace PressurePerformance;
+  Measurements m{};
+  SnapshotWindow window{};
+  DiagnosticSnapshot s{};
+  m.errors = Interrupted;
+  m.pulse(0, {100, 1});
+  m.pulse(0, {200, 1});
+  m.rejected[1] = 2;
+  m.sent[0] = 10;
+  s.take(m, window, 18, 41, true);
+  CHECK_EQUAL(0, s.delta.starts[0]);
+  CHECK_EQUAL(0, s.delta.samples[PulseP]);
+  CHECK_EQUAL(18, window.since);
+  CHECK_EQUAL(41, window.sequence);
+  m.pulse(0, {250, 1});
+  m.rejected[1]++;
+  m.sent[0]++;
+  CHECK_EQUAL(2, s.total.starts[0]);
+  s.take(m, window, 22, 42, false);
+  CHECK_EQUAL(1, s.delta.starts[0]);
+  CHECK_EQUAL(1, s.delta.rejected[1]);
+  CHECK_EQUAL(1, s.delta.sent[0]);
+  CHECK_EQUAL(1, s.delta.samples[PulseP]);
+  CHECK_EQUAL(100, s.maximum[PulseP]);
+  CHECK_EQUAL(3, m.starts[0]);
+  CHECK_EQUAL(2, m.times[PulseP].stats.count);
+  CHECK_EQUAL(Interrupted, m.errors);
+  CHECK_EQUAL(Interrupted, s.flags);
+  CHECK_EQUAL(41, window.sequence);
+}
+
+TEST(PressureResponse, DiagnosticReportNeverWaitsOrOutlivesItsBudget) {
+  using namespace PressurePerformance;
+  SnapshotDrain d{};
+  CHECK_FALSE(d.active);
+  d.start(UINT32_MAX - 9);
+  CHECK_FALSE(d.ready(10, false, false));
+  CHECK_TRUE(d.ready(12, true, false));
+  CHECK_FALSE(d.ready(1490, true, false));
+  CHECK_FALSE(d.active);
+  d.start(30);
+  CHECK_FALSE(d.ready(31, true, true));
+  CHECK_FALSE(d.ready(32, true, false));
+}
 
 TEST(PressureResponse, FirstRejectedConversionSurvivesLaterFailuresAndTimerWrap) {
   using namespace PressurePerformance;

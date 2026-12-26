@@ -182,6 +182,15 @@ void Comm::handlePacket(const uint8_t* buf, uint8_t len) {
   static_assert(Orchestrator::CMD_RECOVER_REGULATORS == RegulatorMotion::Recover, "Recovery opcode");
   if (buf[0] == RegulatorMotion::Recover && !RegulatorMotion::recoveryFrame(buf, len)) return;
 
+  if (buf[0] == DiagnosticControl::Ack) return;
+  if (DiagnosticControl::request(buf[0])) {
+#if LC_PERFORMANCE_RECORDER && !LC_PRESSURE_QUALIFICATION
+    if (!DiagnosticControl::canonical(buf, len)) return;
+#else
+    return;
+#endif
+  }
+
   Orchestrator::Command oc{};
 #if LC_PERFORMANCE_RECORDER
   oc.received = PressureProbe::now();

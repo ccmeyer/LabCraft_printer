@@ -342,6 +342,23 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
                               cmd.identityFrame && cmd.cmd == CMD_SELFTEST_START))
         _selfTestAbortRequested = true;
 #endif
+#if LC_PERFORMANCE_RECORDER && !LC_PRESSURE_QUALIFICATION
+    if (DiagnosticControl::request(cmd.cmd)) {
+      AckMessage ack{};
+      ack.ackCmd = DiagnosticControl::Ack;
+      ack.seq8 = cmd.seq8;
+      ack.seq32 = cmd.seq32;
+      ack.includeSeq32 = ack.includeAckResult = true;
+      ack.ackResult = ACK_RESULT_BUSY;
+      ack.diagnosticReservation = _diagnostics.reserve(
+          cmd.p1, cmd.seq32, cmd.p1 == _regulatorFault.session && diagnosticIdle(),
+          cmd.cmd == DiagnosticControl::Reset, cmd.p2 == 1, HAL_GetTick());
+      const auto queued = enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
+      if (ack.diagnosticReservation && queued != pdPASS) _diagnostics.pending = false;
+      return queued;
+    }
+    _diagnostics.canceled = true; // Any intervening ordinary command takes priority.
+#endif
 	// special commands — handle immediately
 
 	    switch (cmd.cmd) {
@@ -411,6 +428,10 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
           if (optIn) ack.capabilities |= TRANSPORT_CAP_DISPENSE_RESULT;
 #endif
 #if LC_PERFORMANCE_RECORDER
+#if !LC_PRESSURE_QUALIFICATION
+          _diagnostics.hello(_regulatorFault.session);
+          if (optIn) ack.capabilities |= TRANSPORT_CAP_DIAGNOSTICS;
+#endif
           ack.adjacentIdentityHello = adjacentHello;
           const auto queued = enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
           if (queued != pdPASS) _probeHello.observe(false);
@@ -1585,6 +1606,40 @@ bool Orchestrator::waitForBits(EventBits_t bits)
   }
 }
 
+#if LC_PERFORMANCE_RECORDER && !LC_PRESSURE_QUALIFICATION
+bool Orchestrator::diagnosticIdle() const {
+  return !_paused && !_pauseRequested && !_resumeRequested && !_clearRequested &&
+      !_clearing && !_shutdownRequested && !_sessionResetRequested &&
+      _sessionDrain == SessionDrain::None && !_hasInFlightCommand &&
+      _lastAcceptedCmdNum == _lastRetiredCmdNum && !_regulatorFault.blocked() &&
+      !_regulatorClearPending && !_autonomousHomeFailureRequested &&
+      !_homeFailureLatched && !_gantryMotionFailureLatched && !_dispenseFailureLatched &&
+      !_vacuumHomeRequired && !_vacuumClearRequired && !_flashInProgress &&
+      !isFlashSessionArmed() && !isFlashFaultLatched() &&
+      !_motionSessionLease.active() && !_pressureSessionLease.active();
+}
+
+bool Orchestrator::takeDiagnostic(uint32_t sequence) {
+  auto* printer = Printer::instance();
+  taskENTER_CRITICAL();
+  const bool full = _diagnostics.full;
+  const bool reset = _diagnostics.reset;
+  bool idle = diagnosticIdle() && printer && !printer->timerFaulted() &&
+      printer->idleForSensorDiagnostic() && getCommandDepth() == 0 &&
+      !Stepper::stepperX()->isBusy() && !Stepper::stepperY()->isBusy() &&
+      !Stepper::stepperZ()->isBusy();
+  for (unsigned i = 0; idle && i < LC_PRESSURE_PORTS; ++i) {
+    auto* reg = PressureRegulator::tryGet(i);
+    idle = reg && !reg->isHoming() && !reg->isVacuumModeActive() &&
+           (!(full || reset) || reg->idleForSensorDiagnostic());
+  }
+  const bool admit = _diagnostics.take(_regulatorFault.session, idle, HAL_GetTick());
+  taskEXIT_CRITICAL();
+  // Never mask interrupts for a task stack scan or a logger write.
+  return admit && PressureProbe::requestSnapshot(sequence, reset, full);
+}
+#endif
+
 void Orchestrator::drainAckQueue() {
   if (_ackQueue == nullptr) {
     return;
@@ -1596,6 +1651,10 @@ void Orchestrator::drainAckQueue() {
 #if LC_PERFORMANCE_RECORDER
     if (ack.ackCmd == CMD_HELLO_ACK)
       PressureProbe::begin(ack.includeSeq32 ? ack.seq32 : ack.seq8, ack.adjacentIdentityHello);
+#if LC_PERFORMANCE_RECORDER && !LC_PRESSURE_QUALIFICATION
+    if (ack.diagnosticReservation && takeDiagnostic(ack.seq32))
+      ack.ackResult = ACK_RESULT_ACCEPTED;
+#endif
     PressureProbe::latency(true, ack.created);
 #endif
     if (ack.ackCmd == CMD_HELLO_ACK) {
@@ -1960,8 +2019,14 @@ void Orchestrator::_run() {
     }
 
     Command cmd;
-    // 1) always block here until there’s anything in the queue
-    if (xQueueReceive(_cmdQueue, &cmd, pdMS_TO_TICKS(50)) == pdPASS){
+    TickType_t idleWait = pdMS_TO_TICKS(50);
+#if LC_PERFORMANCE_RECORDER && !LC_PRESSURE_QUALIFICATION
+    if (PressureProbe::snapshotPending()) {
+      PressureProbe::pumpSnapshot();
+      idleWait = pdMS_TO_TICKS(5);
+    }
+#endif
+    if (xQueueReceive(_cmdQueue, &cmd, idleWait) == pdPASS){
         // Flush any queue ACKs generated for this command before a long-running
         // handler like CMD_SELFTEST_START enters its execution path.
         drainAckQueue();

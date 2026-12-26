@@ -7,6 +7,7 @@
 #include "Logger.h"
 #include "WatchdogSupervisor.h"
 #include "PressureSensorWatchdogTelemetry.h"
+#include "DiagnosticSnapshot.h"
 #include <cstring>
 
 #if defined(__GNUC__) && defined(__arm__)
@@ -26,6 +27,20 @@ uint32_t session, generation;
 bool collecting;
 Stamp opened;
 uint32_t flashWords, flashTasks;
+#if !LC_PRESSURE_QUALIFICATION
+// Orchestrator-owned. Never keep a pointer to a task after resuming the scheduler.
+SnapshotWindow window{};
+SnapshotDrain drain{};
+struct LiveReport {
+  DiagnosticSnapshot values;
+  uint32_t sequence, ms, copyUs, scanUs, worstLineUs;
+  unsigned heap, minimum, line, tasks;
+  const char* mode;
+  struct Stack { char name[configMAX_TASK_NAME_LEN]; unsigned words; } stack[24];
+};
+LiveReport live{};
+static_assert(sizeof(live) + sizeof(window) <= 1024, "Review diagnostic RAM");
+#endif
 struct ExportSnapshot {
   PressureSensorWatchdogSnapshot bus;
   uint32_t ms, gap[2], rejected[2], count[2];
@@ -89,6 +104,10 @@ void begin(uint32_t id, bool adjacentIdentityHello) {
   collecting = false;
   taskEXIT_CRITICAL();
   // Only the orchestrator starts and exports sessions. Other writers now skip.
+#if !LC_PRESSURE_QUALIFICATION
+  drain.active = false;
+  window = {};
+#endif
   std::memset(&data, 0, sizeof(data));
   peaks = {};
   first = {};
@@ -274,7 +293,99 @@ void exitFailure(uint8_t flags, uint32_t fault, bool travel) {
   record([&] { exits.fail(HAL_GetTick(), flags, fault, travel); });
 }
 
+#if !LC_PRESSURE_QUALIFICATION
+bool snapshotPending() { return drain.active; }
+
+bool requestSnapshot(uint32_t sequence, bool reset, bool full) {
+  auto* logger = Logger::instance();
+  if (!collecting || !session || !exits.hasBoot || !logger || !logger->handle() ||
+      drain.active || (reset && full) || !(sequence & 0x80000000u)) return false;
+  live.mode = reset ? "reset" : full ? "full" : "light";
+  live.sequence = sequence;
+  live.line = live.tasks = live.scanUs = live.worstLineUs = 0;
+  // Only scalar counters are copied under the interrupt mask. Report formatting,
+  // DMA and the optional idle stack scan all happen outside this section.
+  taskENTER_CRITICAL();
+  const auto at = now();
+  live.ms = at.ms - opened.ms;
+  live.values.take(data, window, live.ms, sequence, reset);
+  live.copyUs = TIM5->CNT - at.us;
+  taskEXIT_CRITICAL();
+  live.heap = xPortGetFreeHeapSize();
+  live.minimum = xPortGetMinimumEverFreeHeapSize();
+  if (full) {
+    TaskStatus_t tasks[24]{};
+    const uint32_t start = TIM5->CNT;
+    vTaskSuspendAll();
+    const unsigned expected = uxTaskGetNumberOfTasks();
+    const unsigned count = uxTaskGetSystemState(tasks, 24, nullptr);
+    if (!count || count != expected) live.values.flags |= StackInventory;
+    for (unsigned i = 0; i < count; ++i) {
+      const auto& task = tasks[i];
+      if (task.eCurrentState == eDeleted) continue;
+      auto& stack = live.stack[live.tasks++];
+      const char* name = task.pcTaskName;
+      if (PressureRegulator::regP().ownsProbeTask(task.xHandle)) name = "PRegP";
+#if LC_PRESSURE_PORTS > 1
+      if (PressureRegulator::regR().ownsProbeTask(task.xHandle)) name = "PRegR";
+#endif
+      stack.words = task.usStackHighWaterMark;
+      if (!name || !stack.words) live.values.flags |= StackInventory;
+      std::strncpy(stack.name, name ? name : "unknown", sizeof(stack.name) - 1);
+      stack.name[sizeof(stack.name) - 1] = 0;
+    }
+    live.scanUs = TIM5->CNT - start;
+    xTaskResumeAll();
+  }
+  if (!clockRunning()) live.values.flags |= Clock;
+  drain.start(at.ms);
+  return true;
+}
+
+void pumpSnapshot() {
+  if (!drain.active) return;
+  const auto* orch = Orchestrator::instance();
+  auto* log = Logger::instance();
+  if (!drain.ready(HAL_GetTick(), log && log->idleForReport(), !collecting ||
+                   orch->_sessionResetRequested || orch->_clearRequested || orch->_shutdownRequested)) return;
+  const unsigned line = live.line++;
+  const uint32_t start = TIM5->CNT;
+  const auto& v = live.values;
+  // At most one short line on an idle logger per service. A truncated request
+  // cannot be confused with the final numbered [Perf] session export.
+#define DIAG(format, ...) log->log("[Diag] %lu %u " format "\r\n", live.sequence, line, __VA_ARGS__)
+  if (!line) {
+    DIAG("begin v=1 id=%lu generation=%lu boot=%lu mode=%s ms=%lu window=%lu since=%lu flags=%lu",
+         session, generation, exits.boot, live.mode, live.ms, window.sequence, window.since, v.flags);
+  } else if (line == 1) {
+    DIAG("memory heap=%u minimum=%u tasks=%u copy_us=%lu scan_us=%lu",
+         live.heap, live.minimum, live.tasks, live.copyUs, live.scanUs);
+  } else if (line <= 3) {
+    const unsigned i = line - 2;
+    const auto* h = v.holds[i];
+    DIAG("port=%u starts=%lu,%lu sent=%lu,%lu rejects=%lu,%lu holds=%lu,%lu,%lu,%lu,%lu,%lu,%lu",
+         i, v.total.starts[i], v.delta.starts[i], v.total.sent[i], v.delta.sent[i],
+         v.total.rejected[i], v.delta.rejected[i], h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
+  } else if (line < 4 + IntervalCount) {
+    const unsigned i = line - 4;
+    DIAG("%s n=%lu,%lu max_us=%lu", metrics[i], v.total.samples[i], v.delta.samples[i], v.maximum[i]);
+  } else if (line < 4 + IntervalCount + live.tasks) {
+    const auto& task = live.stack[line - 4 - IntervalCount];
+    DIAG("stack %s words=%u", task.name, task.words);
+  } else {
+    DIAG("end line_us=%lu elapsed_ms=%lu", live.worstLineUs, HAL_GetTick() - drain.started);
+    drain.active = false;
+  }
+#undef DIAG
+  const uint32_t cost = TIM5->CNT - start;
+  if (cost > live.worstLineUs) live.worstLineUs = cost;
+}
+#endif
+
 void shutdown() {
+#if !LC_PRESSURE_QUALIFICATION
+  drain.active = false;
+#endif
   if (!collecting) return;
   taskENTER_CRITICAL();
   collecting = false;

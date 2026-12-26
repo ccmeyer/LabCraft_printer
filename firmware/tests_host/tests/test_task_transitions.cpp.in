@@ -9,6 +9,7 @@
 #include "OrchestratorCompletionPolicy.h"
 #include "CppUTest/TestHarness.h"
 
+#include "DiagnosticControl.h"
 namespace {
 using namespace HomeInterruptionPolicy;
 using TaskHandle_t = void*;
@@ -236,6 +237,7 @@ struct Command {
     uint32_t p3u() const { return p3; }
 };
 struct AckMessage {
+    bool diagnosticReservation=false;
     int ackCmd=0,seq8=0;
     uint32_t seq32=0,capabilities=0,expectedSeq32=0,ackResult=0;
     bool includeSeq32=false,includeCapabilities=false,includeAckResult=false,includeExpectedSeq32=false;
@@ -266,7 +268,7 @@ struct Orchestrator {
            CMD_HELLO=1, CMD_HELLO_ACK=2, CMD_BYE_ACK=3, CMD_CLEAR_ACK=4,
            TRANSPORT_CAPABILITIES=1, TRANSPORT_CAP_REGULATOR_MOTION=2, TRANSPORT_CAP_DISPENSE_RESULT=4,
            pdPASS=1,pdTRUE=1,pdFALSE=0,WAIT_QUANTUM_MS=5,BIT_FLASH_DONE=1 };
-    struct Lease { bool active() { return false; } void end() {} } _motionSessionLease, _pressureSessionLease;
+    struct Lease { bool active() const { return false; } void end() {} } _motionSessionLease, _pressureSessionLease;
     struct { void save(RegulatorMotion::Fault) {} } retainedRegulatorFault;
     RegulatorMotion::Latch _regulatorFault{};
     RegulatorPausePolicy::Snapshot _regulatorPauseSnapshot{};
@@ -400,6 +402,16 @@ struct Orchestrator {
         if (deferPrint && _argsHomeP.active) runWorker(&_argsHomeP);
         return homeDone;
     }
+    DiagnosticControl::Slot _diagnostics;
+    enum { ACK_RESULT_BUSY=4 };
+    bool diagnosticIdle() const;
+    bool isFlashSessionArmed() const { return false; }
+    bool isFlashFaultLatched() const { return false; }
+    int diagnostic(Command cmd) {
+        int* pxHigherPriorityTaskWoken=nullptr;
+        @DIAG_ISR@
+        return pdFALSE;
+    }
     int hello() {
         Command cmd;
         cmd.cmd=CMD_HELLO;
@@ -414,6 +426,7 @@ struct Orchestrator {
             auto* printer=Printer::instance();
             @DISPATCH@
 };
+@DIAG_IDLE@
 @ACK@
 @RETIRE@
 @WAIT@
@@ -453,6 +466,51 @@ TEST_GROUP(TaskTransitions) {
         for (int i=0;i<2;++i) { ports[i]=PressureRegulator{}; ports[i]._sensorPort=i; }
     }
 };
+
+TEST(TaskTransitions, DiagnosticControlUsesOnlyAnAckAndRefusesUnsafeWork) {
+    Command cmd;
+    cmd.cmd=DiagnosticControl::Get;
+    cmd.p1=42;
+    cmd.p2=1;
+    cmd.seq32=0x80000001u;
+    orch._diagnostics.hello(42);
+    orch._regulatorFault.hello(42,0);
+    orch._lastAcceptedCmdNum=orch._lastRetiredCmdNum=7;
+    orch._nextExpectedCmdNum=8;
+    CHECK(orch.diagnostic(cmd));
+    auto& ack=orch.acks.item;
+    CHECK(ack.diagnosticReservation && ack.includeSeq32 && ack.includeAckResult);
+    CHECK_EQUAL(0x72, ack.ackCmd);
+    CHECK_EQUAL(cmd.seq32, ack.seq32);
+    CHECK(orch._diagnostics.take(42, true, now));
+    cmd.cmd=DiagnosticControl::Reset;
+    cmd.p2=0;
+    auto busy=[&]() {
+        CHECK(orch.diagnostic(cmd));
+        CHECK_FALSE(ack.diagnosticReservation);
+        CHECK_EQUAL(4,ack.ackResult);
+        ++cmd.seq32;
+    };
+    busy(); // replay
+    orch._hasInFlightCommand=true;
+    busy();
+    orch._hasInFlightCommand=false;
+    orch._lastRetiredCmdNum=6;
+    busy();
+    orch._lastRetiredCmdNum=7;
+    orch._shutdownRequested=true;
+    busy();
+    orch._shutdownRequested=false;
+    orch._sessionDrain=Orchestrator::SessionDrain::Requested;
+    busy();
+    orch._sessionDrain=Orchestrator::SessionDrain::None;
+    orch._regulatorFault.hello(42,1);
+    busy();
+    CHECK_EQUAL(0,orch.commands.depth);
+    CHECK_EQUAL(7,orch._lastAcceptedCmdNum);
+    CHECK_EQUAL(7,orch._lastRetiredCmdNum);
+    CHECK_EQUAL(8,orch._nextExpectedCmdNum);
+}
 
 TEST(TaskTransitions, HelloDuringReportCancelsExportAndKeepsFirstHandshake) {
     CHECK(orch.receive(Orchestrator::CMD_GOODBYE));

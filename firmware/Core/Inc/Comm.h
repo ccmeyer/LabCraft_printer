@@ -111,6 +111,7 @@ static constexpr uint32_t TRANSPORT_CAP_STATUS_FRONTIERS = (1u << 1);
 static constexpr uint32_t TRANSPORT_CAP_PAUSE_AFTER_SEQ32 = (1u << 2);
 static constexpr uint32_t TRANSPORT_CAP_SESSION_SEQ_PERSIST = (1u << 3);
 static constexpr uint32_t TRANSPORT_CAP_REGULATOR_MOTION = (1u << 4);
+static constexpr uint32_t TRANSPORT_CAP_DIAGNOSTICS = (1u << 6);
 static constexpr uint32_t TRANSPORT_CAP_DISPENSE_RESULT = (1u << 5);
 static constexpr uint32_t TRANSPORT_CAPABILITIES =
     TRANSPORT_CAP_QUEUE_ACK |

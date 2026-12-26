@@ -36,6 +36,11 @@ struct Tx {
 Stamp now();
 void begin(uint32_t id, bool adjacentIdentityHello);
 void shutdown();
+#if !LC_PRESSURE_QUALIFICATION
+bool requestSnapshot(uint32_t sequence, bool reset, bool full);
+bool snapshotPending();
+void pumpSnapshot();
+#endif
 enum class TracePoint : uint8_t { Idle, BeforeExport, AfterExport };
 void tracePoint(TracePoint point);
 void retiringFlashTask(void* handle);
