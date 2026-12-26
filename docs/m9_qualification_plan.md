@@ -11,8 +11,8 @@ Multiple rows share each printer session.
 Join the [evidence review](m9_qualification_evidence.csv) to the original
 matrix by ID. It preserves the [reviewed priorities](application_restructuring.md#water96-evidence-m41)
 from `9934e9d9`, including provisional D03, and identifies the **next
-action** for each case. The original minimum samples, gates and verdicts
-still apply. Use **Offline checks** to find existing tests. Paths separated
+action** for each case. Retain the original verdicts and measurement requirements. M54
+retires the separate D04 run and carries its observations into F03–F04 and D05. Use **Offline checks** to find existing tests. Paths separated
 by ` | ` identify files to inspect for the relevant behavior. A path carries
 no pass credit. C05 needs a separate measurement decision and H02 needs
 owner disposition, so neither lists an executable check.
@@ -21,7 +21,8 @@ owner disposition, so neither lists an executable check.
 | --- | ---: | --- |
 | Offline | 15 | Check the selected revision with host, simulated, saved-data or fake-link tests first. |
 | Review | 12 | Compare the scope and original verdict of each record. Some reviews depend on future recordings. Collect only missing evidence. |
-| Bench | 20 | A physical observation is still needed. One compatible session can cover several cases. |
+| Retired | 1 | D04 remains available for replay and refusal tests. |
+| Bench | 19 | A physical observation is still needed. One compatible session can cover several cases. |
 | Conditional | 1 | E05 depends on the observed origin and any change to the reduced path. |
 | Deferred | 1 | C05 remains outside the approved measurement scope. |
 
@@ -37,7 +38,7 @@ resolved the historical M9B.4 verification hold on its tested revision.
 
 ### Before allocating bench time
 
-Use this order for the **20 Bench cases**. The number of sessions depends
+Use this order for the **19 Bench cases**. The number of sessions depends
 on admission, fixture changes and recovery. Group compatible observations
 only within an admitted workload. Keep each required start, independent
 sample, recovery boundary and [acceptance gate](#acceptance-gates-for-the-matrix).
@@ -52,36 +53,27 @@ Match [C01–C04 and D01–D03](hil_9s_tracked_resources.md#preceding-dry-eviden
 by image, fixture and workload. Retain the failed reports, timing exceptions
 and limited functional decisions. Leave C05 deferred.
 
-Start with the D04 row from the Windows worktree. All of its listed checks
-use Python with simulated devices. Select host tests separately for rows
-that also reference C++.
+**M54 decision.** Production gains the passive recorder. The wire protocol
+and command admission stay unchanged. M55 must adapt the analyzer and
+reject incomplete or inconsistent recordings. M56 reconciles candidate,
+workload, evidence and admission before any M57 attended work. None of
+these plans grants machine access. The [old pilot](hil_10p_water_pilot.md)
+requires app `4853f71f`, firmware `3b7358cb` and a same-boot D03 history
+interrupted by later sessions. Preserve its refusals, recovery and
+[closed preview](hil_10o_water_stage.md). Those pins cannot admit M54.
+
+For example, check F03 offline from the Windows worktree.
 
 ```powershell
-$case = Import-Csv docs/m9_qualification_evidence.csv | Where-Object ID -eq 'D04'
+$case = Import-Csv docs/m9_qualification_evidence.csv | Where-Object ID -eq 'F03'
 $files = $case.'Offline checks' -split ' \| '
 .\tools\run_worktree_tests.ps1 -PytestArgs (@('-q') + $files)
 ```
 
-1. **D04 · Resolve admission first.** The [four-well rehearsal and stage
-   checks](hil_10p_water_pilot.md) exist. Admission is closed. The source
-   check still requires the app at `4853f71f` and firmware at `3b7358cb` apart
-   from the image. At `b721ba15` the app differs in 53 files and the only
-   other firmware difference is `firmware/AGENTS.md`. The recipe and helper
-   Git blob match their pins. The [Production preview](hil_10o_water_stage.md)
-   reports `reviewed_image=false`, `admitted=false` and no parent. Later LC-001 sessions
-   intervened in the required [same-boot D03 history](hil_10p_water_pilot.md#after-the-hil-10r-refusal).
-   Reconcile exact sources, recipe, helper, installation, boot, journal,
-   refusals and recoveries before proposing a new stage. Keep the historical
-   failures. A fresh review must resolve any mismatch.
-
-   Plan one [Water run](hil_10h_water_run_sheet.md) on the separate Pressure
-   v5 recorder with CP2102, normal head in slot 1, 200 µL and calibrated
-   shallow 384-well geometry. Record A1–D1 at ten pairs each, requested
-   20 Hz. Target Pause at B1, verify its credit and regulator activity
-   before C1, and return to slot 1. Capture five history lookups and verify
-   actual busy overlap without extra UART traffic. Update D05 across
-   later runs. Seek one measured exercise per uncovered required task or
-   fault path. Production status cannot establish spare stack.
+1. **D05 · Identify missing measurements.** Map required tasks, transient
+   workers and fault paths to the Production sessions below. Require one
+   measured exercise per uncovered path where safe. Idle samples and
+   ordinary Status cannot establish active stack margins.
 2. **E01–E04 · Dry staged returns.** Recheck B04–B06, D01 and the
    staged failure decoder, including the earlier print stop at 451 starts.
    Bind each staged build and fixture. Establish independent switch,
@@ -103,10 +95,15 @@ $files = $case.'Offline checks' -split ' \| '
    [reconnect and Clear](../tools/qualification/app_mcu_suite.py), checking
    fresh session, lost motion trust and synchronized idle counters. The busy
    bounded WAIT → Pause → Clear needs its own guarded action and admission.
-4. **F03–F04 · Healthy Production comparison.** Develop and rehearse the
-   [matched Production run](hil_9s_tracked_resources.md) with a fresh plan
-   and D04 inputs. Keep normal preflight. Record four wells, one Pause and
-   explicit Resume, observed phase, independent edges and saved credits.
+4. **F03–F04 · Healthy Production run.** Rehearse a fresh plan with normal
+   preflight and the [four-well workload](hil_9s_tracked_resources.md).
+   Retain the CP2102, normal head in slot 1, 200 µL and calibrated
+   shallow 384-well geometry for comparison.
+   Record A1–D1 at ten pairs each, requested 20 Hz. Target Pause at B1,
+   check its credit and regulator activity before C1, explicitly Resume
+   and return the head to slot 1. Record actual phase, independent edges,
+   saved credits, timing and task minima. Verify busy overlap without
+   extra UART traffic.
    Time one idle and one busy lookup on 96 history records, plus repeat,
    cancel and refresh. Keep the 2.5 s silence rule. For **G07** reuse the
    load and timing method in a distinct camera exercise with one fresh and
@@ -148,7 +145,7 @@ $files = $case.'Offline checks' -split ' \| '
 
 **At each boundary** the agent prepares the exact preview, checks the
 candidate, limits and custody, drives the admitted controls and records
-results and restoration (H01). For D04 the operator verifies the initial
+results and restoration (H01). For F03 the operator verifies the initial
 fixture, gripper opening, secure pickup and physical return as described
 on the [run sheet](hil_10h_water_run_sheet.md#what-to-confirm-at-the-pi).
 Ask the operator once per permitted scope for attendance, fixture, clearance
@@ -198,33 +195,42 @@ from [release qualification](release_process.md#release-test-coverage).
 
 ## Coverage of the parent matrix
 
-The order follows the [15 original scenarios](tmc2208_production_reliability_plan.md#qualification-matrix).
-Apply B01, B02, B14 and H01–H02 across campaigns. Require F01 before
-powered Production work. In the [case matrix](m9_qualification_matrix.csv),
-two digits identify a case (F01), one digit identifies its campaign (F1)
-and letters S, T, M, L, P, K and R refer to the acceptance gates below.
+Choose the changed behavior in the [reliability plan](tmc2208_production_reliability_plan.md#qualification-matrix).
+Look up the named cases in the [test list](m9_qualification_evidence.csv)
+for exact files and saved observations. Apply B01, B02, B14 and H01–H02
+throughout. Require F01 before powered Production work.
 
-| Original scenario | Offline and instrumented controls | Candidate evidence still needed |
+| Change and failure risk | Existing tests by case | Remaining evidence on the candidate |
 | --- | --- | --- |
-| Delayed half-pair | B03, B05 | C02, C04–C05, F03 |
-| Sustained loaded array and repeated homes | D02 | G01–G03 |
-| Software and independent extent returns | B04–B05, D01 | E01–E04, conditional E05 |
-| Editable copy and untouched stock calibration | B10 | G04, G08 |
-| No drive or stuck switch | B04, B06 | D01, E01–E04, F07–F08, no forced obstruction |
-| Flat, stale, wrong-way or slow pressure | B05–B06 | C01–C04, D02–D03, G03 |
-| Stack, vacuum and concurrent control | B02, B06 | C01–C04, D03–D05, F07 |
-| Six of ten complete | B08–B09 | F06, G06, G09 |
-| Six print, five refuel | B09 | F05, F09, G09 |
-| In-flight seventh, lost result or pre-reset uncertainty | B08–B09, B12 | F05–F09 for observed phases and containment |
-| Two pending wells or cancellation | B07–B10 | F02–F06, G05 |
-| Replacement, recalibration or suspect delivery | B10 | G04–G06, G09 |
-| History, boot provenance and two link losses | B07, B11–B12 | F02, F04, F08–F09, G07 |
-| Aborted original and independent draft | B10 | G08–G09 |
-| Upgrade and interrupted package rollback | B13 covers file compatibility | M10 only, outside M9 |
+| 1A–1B · Pair spacing or timer completion slips under load | B03 timer and cancellation, B05 freshness, C02/C04 replay | F03 independent edges, G01 uninterrupted delivery and G02 repeated automatic returns. C05 deferred. |
+| 2A–2C · Wrong calibration, stale lookup or blocked Qt | G04–G07 calibration, revision and history tests, B10–B11 | F04 busy history, G04–G07 real imaging, head exchange, untouched stock and split volumes |
+| 3A–3B · Reversal fails, switch stays active or home trust survives interruption | B04 limit and interruption, D01 dry comparison | E01–E04 independent travel, origin, release and resumed pulses per port. F07–F08 recovery without forcing an obstruction. |
+| 4 · Ineffective or stale pressure, missed bounded stop | B05 target, freshness and watchdog, B06 shutdown, C01–C04 and D02 dry comparisons | G03 loaded range and drift, F07–F08 benign fault per port and explicit recovery |
+| 4.5A–D and M54 · Vacuum exit races, stack exhaustion or recorder overhead | B02 static checks, B06 exit ordering, D03 dwell, D05 peaks | F03–F04 timing and task lifetimes, D05 remaining loaded and fault paths. Compare only matched workloads. |
+| 5 · Cancellation loses partial counts or credits an uncertain pair | B07–B09 receipt ordering, cuts and restart | F05 before start and between valves, F06 six of ten with same and reopened app. Leave missed cuts open. |
+| 6A–6B · Framing loss, stale session or duplicate dispatch | B07–B09 fake links and checkpoints, B11 reader failures | F01–F04 startup, reconnect, Clear and latency, F05–F08 hold through interruption and reset |
+| 7A–7B · Copy inherits progress or recovery changes earlier credits | B08–B10 conflict and isolation, G08 copy tests | F06 and G04–G06 deliberate continuation, G08–G09 reopen originals, copies and history |
+| 8 · Historical fault hides current failure | B12 two losses and incomplete capture | F08 retained fault, F09 and G09 reconcile exports against independent timelines |
+| 10 · Incompatible upgrade or rollback | B13 file compatibility | Package and rollback qualification belongs to M10. |
+
+### Firmware workloads to retain
+
+Use the [build profiles](../firmware/scripts/build_firmware_headless.ps1)
+and [request checks](../firmware/Core/Inc/DiagnosticProfile.h) for current
+behavior. The [selector inventory](../firmware/docs/audit/production_diagnostic_inventory.md#selectors-generated-results-and-host-dependencies)
+explains the engineering workloads.
+
+| Profile | Decision |
+| --- | --- |
+| Production | Use for ordinary service, app calibration and tracked F/G work including passive measurements. No new 2149 access. |
+| Pressure | Keep 2149 open-air cadence and historical v5 replay. Retire the duplicate recorder-only D04 campaign. Dry startup, sustained and vacuum records remain workload-specific comparisons. |
+| PressureHome | Keep reduced-threshold 2149 only for conditional E05. It cannot prove full travel or physical extent. |
+| PressureLimitRefuel and PressureLimitPrint | Keep port-specific 2149 trials for E01–E04. Each geometry needs its own passive predecessor and powered session. |
+| Developer | Keep targeted injection, scheduling, motion and camera benchmarks, cadence, valve gap, gripper stress and gain sweeps for engineering regressions. Do not require the whole suite for Production or transfer its results to the shipped image. |
 
 ## Proposed stages and campaign order
 
-The original strategy below describes the proposed order. For later
+The original strategy below is historical, including D2 and its flash budget. For later
 revisions and carry-forward decisions, use the [evidence review](#choosing-the-next-check).
 
 | Stage | Work and exit decision |
@@ -527,7 +533,7 @@ a head dry deliberately. Keep uncertainty visible in the original run.
 | Need | Smallest useful change to review | When MCU work would be justified |
 | --- | --- | --- |
 | Peak timing | HIL owner supplies C1–C4 raw records, analyzer revision, flags, clock correlation, setup, all waits and restoration. Retain five v2 slots and three threshold counts. Verify all 20 MCU pulse rows in C2 and independently observe C4 edges where authorized. | None for the two matching trains. HIL-6D classifies time by the preceding observation. Wait totals may overlap spacing. No detailed 400-start trace comes from five slots. |
-| Task margins under real load | Determine if existing per-session task, heap and timing summaries are valid for D2. Extend **Python** validation for explicit workload and task inventories. The v2 analyzer currently expects 0 or 200 app pairs. Its targeted 10-pair diagnostic or 200-pair train cannot stand in for repeated arrays. Flag 32 invalidates inconsistent peak evidence. | Only if required task, transient worker, fault or multi-command observations cannot be recovered. Consider a bounded per-task minimum or per-command summary in a focused profile. Never ignore a flag, add per-pulse UART traffic or infer Production runtime from static sizes. |
+| Task margins under real load | Determine if existing per-session task, heap and timing summaries are valid for F03–F04 and D05. Extend **Python** validation for explicit workload and task inventories. The historical v2 analyzer expects 0 or 200 app pairs. Its targeted 10-pair diagnostic or 200-pair train cannot stand in for repeated arrays. Flag 32 invalidates inconsistent peak evidence. | Only if required task, transient worker, fault or multi-command observations cannot be recovered. Consider a bounded per-task minimum or per-command summary in a focused profile. Never ignore a flag, add per-pulse UART traffic or infer Production runtime from static sizes. |
 | Reversal and home timeline | Combine current counters, controller pressure trace, failure log, separate switch/STEP/DIR/vent capture and mechanical witness on a common timebase. The existing stage captures one event. Check repeated loaded event visibility. | If accepted sample age, confirmed switch, origin or first failure cannot be associated with each return, review a bounded event buffer containing channel, time, sequence, phase, position, readiness and overflow. No new motion recipe. |
 | Exact cancellation and retained fault | Start with existing guarded Clear, application actions and independent capture. Keep deterministic cut points and bad sensors in host tests. Confirm a benign fault fixture or independently admissible retained state before F5. The existing recovery grant is specific to one old print fault. | **Owner review before any implementation** if exact boundary triggering, safe regulator interruption, or separation of retained state from HELLO reassertion cannot otherwise be demonstrated. Prefer a one-shot diagnostic inhibit at an existing checked boundary in an isolated profile. Require evidence of no extra pulse and separate review of transferability to Production. |
 | Actual app and storage behavior | Record reader generation and receive sequence, raw frame times, queued ACK, callback completion, Qt heartbeat, writer begin/end, file identity, credit and next TX on one monotonic timeline. Time the worker and metadata checks. Bound the observer and measure overhead. | Host work only. If data is unavailable without app changes, propose an opt-in observer separately. Do not change the wire protocol. |
