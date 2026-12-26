@@ -120,6 +120,36 @@ original one-Pause workflow after at least 48 credits, including its
 separate attended receipt checks. No simulator schedule grants access to
 the printer. See [which qualification checks remain](m9_qualification_plan.md#choosing-the-next-check).
 
+For a pause **during** dispensing or a head change at a settled stop, run
+these focused offline cases.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @(
+    '-q', '--run-sil-lifecycle', 'tests/test_water96_active_pause.py',
+    'tests/test_water96_recalibration.py', 'tests/test_water96_recalibration_evidence.py'
+)
+```
+
+* [Pause during B6](../tests/test_water96_active_pause.py) uses the Qt
+  Pause dialog with an in-memory serial peer. The peer reports two of
+  five drops and holds that total across two paused updates. No credit
+  is due until the terminal receipt. Resume Entire Array finishes all
+  96 wells even with a duplicate receipt. Finish Current Well and Stop
+  ends at seven credits after the queue clear. Read `active-pause.json`
+  in each test directory. These injected statuses cannot establish MCU
+  timing or physical ejection.
+* [Recalibrate before Resume Print](../tests/test_water96_recalibration.py)
+  requests Stop After Well at 24 credits and verifies the actual settled
+  count. The window returns and reloads the head or selects a same-stock
+  spare through Swap. The fixture supplies the spare. Cancel must preserve
+  the checkpoint. Applying a changed measurement requires a reason and
+  confirmation. Completed wells retain five 18 nL drops and remaining wells
+  receive ten 9 nL drops after deliberate Resume. The
+  [evidence check](../tools/qualification/hil/water96_recalibration.py)
+  compares the checkpoint with saved revisions, progress, both keys and
+  calibration history after return, park, disconnect and reopen. Read
+  `water96-reload.json` and `water96-replacement.json` for the actual split.
+
 **Wider release scope.** Reuse matched results across the [reliability
 matrix](tmc2208_production_reliability_plan.md#qualification-matrix).
 The review at `9934e9d9` (`docs/m9c2_release_scope.csv`) classified 47 of
