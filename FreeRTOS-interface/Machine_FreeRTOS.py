@@ -4925,6 +4925,8 @@ class LogReader(QThread):
         self._running = True
         self._stop_requested = False
         self._discarding_legacy_stats = False
+        self.session_export = None
+        self._export_deadline = 0.0
 
         self.message_history = deque(maxlen=2000)  # NEW: keep up to 2000 recent messages
         self._level_re = re.compile(r'^\s*\[(DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL)\]\s*(.*)$', re.I)
@@ -4943,7 +4945,10 @@ class LogReader(QThread):
     # ---------- thread loop ----------
     def run(self):
         """Continuously read lines and suppress legacy runtime-stat blocks."""
-        while self._running and not self.isInterruptionRequested():
+        export = self.session_export
+        while not self.isInterruptionRequested():
+            if not self._running and (not export or export.finished or time.monotonic() >= self._export_deadline):
+                break
             try:
                 if not self.ser or not self.ser.is_open:
                     break
@@ -4951,6 +4956,11 @@ class LogReader(QThread):
                 line = self.ser.read_until(expected=b'\n', size=1024)
                 # line = self.ser.readline()
                 if not line:
+                    continue
+                if export is not None and b"[Perf]" in line:
+                    # Preserve framing before the UI's lossy text decoding.
+                    export.feed(line)
+                if export is not None and not self._running:
                     continue
                 text = line.decode('ascii', errors="ignore").rstrip("\r\n")
                 # Always emit raw line for anything else listening
@@ -4972,6 +4982,8 @@ class LogReader(QThread):
 
             except (serial.SerialException, OSError, TypeError, ValueError):
                 break
+        if export is not None:
+            export.stopped = True
 
     def _close_serial_port(self):
         ser = getattr(self, "ser", None)
@@ -4986,6 +4998,12 @@ class LogReader(QThread):
             return
 
         self._stop_requested = True
+        if self.session_export is not None and self.session_export.goodbye and not self.session_export.finished:
+            # Only after a matched BYE_DONE. The existing 250 + 1000 ms
+            # reader join covers the MCU's 1 s export and one 100 ms read.
+            self._export_deadline = time.monotonic() + 1.0
+            self._running = False
+            return
         self._running = False
 
         try:
@@ -7340,7 +7358,11 @@ class Machine(QObject):
             on_timeout=self._on_goodbye_done  # proceed anyway after timeout
         )
 
-    def _on_goodbye_done(self):
+    def _on_goodbye_done(self, ack=None):
+        export = getattr(self.log_reader, "session_export", None)
+        if (export is not None and ack and ack.get("ack_cmd") == BYE_DONE
+                and self._goodbye_seq32 is not None and ack.get("seq32") == self._goodbye_seq32):
+            export.goodbye = True
         # Do not flush a port still owned by SerialReader. disconnect_handler()
         # requests reader shutdown before closing the transport.
         print('Goodbye acknowledged, machine disconnected.')
@@ -7608,6 +7630,10 @@ class Machine(QObject):
             self.log_reader.lineReceived.connect(self.on_log_line_received)
             self.log_reader.messageReceived.connect(self.on_log_message_received)
             self.log_reader.flashStateChanged.connect(self.on_flash_state_changed)
+            export = getattr(getattr(self, "_telemetry_capture", None), "session_export", None)
+            if export is not None:
+                export.opened(identity)
+                self.log_reader.session_export = export
             self.log_reader.start()
             self._machine_log_identity = identity
             self._last_log_start_error = ""
