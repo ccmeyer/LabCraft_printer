@@ -21,6 +21,34 @@ def _read(path):
     return rows
 
 
+def test_hello_binding_uses_actual_wire_sequence_and_sent_pairs(qapp, test_profile, tmp_path):
+    board = mfr.Machine(SimpleNamespace(), profile=test_profile, black_box_log_dir=tmp_path)
+    frames = []
+    board._write_frame = frames.append
+    board.begin_log_thread = lambda: True
+    board.ser = SimpleNamespace(name="COM_TEST")
+    board._start_mcu_response_watchdog = board.begin_execution_timer = board.pump_send_queue = lambda: None
+    path = tmp_path / "wire.jsonl"
+    recorder = capture.attach_telemetry(board, path, "host-grant")
+    try:
+        board._send_hello()
+        seq = 0x80000000
+        assert frames == [mfr.build_frame(mfr.HELLO, seq, p1=mfr.REGULATOR_HELLO_V1,
+                                          p2=board._regulator_session, p3=0)]
+        board._on_any_ack(dict(ack_cmd=mfr.HELLO_ACK, seq32=seq, seq8=0,
+                               capabilities=mfr.REQUIRED_TRANSPORT_CAPS))
+        board._record_command_event(mfr.Command(1, "DISPENSE", 10, 20, board._regulator_session), "sent")
+    finally:
+        assert recorder.close()
+        board._cancel_pending_acks()
+    rows = _read(path)
+    assert [(r["kind"], r["hello_seq"]) for r in rows if "hello_seq" in r] == [
+        ("hello", seq), ("hello_ack", seq)]
+    assert rows[1]["regulator_session"] == board._regulator_session
+    sent, = [r for r in rows if r["kind"] == "command"]
+    assert sent["tracked"] and sent["pairs"] == 10
+
+
 def test_unexpected_serial_loss_and_watchdog_are_distinct_faults(qapp, test_profile, tmp_path):
     board = mfr.Machine(SimpleNamespace(), profile=test_profile, black_box_log_dir=tmp_path)
     path = tmp_path / "disconnect.jsonl"

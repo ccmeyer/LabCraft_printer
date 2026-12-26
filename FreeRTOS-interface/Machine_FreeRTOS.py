@@ -6875,6 +6875,11 @@ class Machine(QObject):
         self._write_frame(build_frame(
             HELLO, hello_seq, p1=REGULATOR_HELLO_V1, p2=self._regulator_session, p3=remembered,
         ))
+        if getattr(self, "_telemetry_capture", None) is not None:
+            observe_telemetry(self, "hello", {
+                "epoch": self._transport_epoch, "hello_seq": hello_seq,
+                "regulator_session": self._regulator_session,
+            })
         self._start_ack_wait(
             HELLO_ACK, hello_seq, 1000,
             on_ok=self._on_hello_ack,
@@ -6902,6 +6907,10 @@ class Machine(QObject):
             self._fail_connection_for_log_channel()
             return
         self._clear_transport_fault_latch("clean_hello")
+        if getattr(self, "_telemetry_capture", None) is not None:
+            observe_telemetry(self, "hello_ack", {
+                "epoch": self._transport_epoch, "hello_seq": (ack or {}).get("seq32"),
+            })
         self._cancel_all_queue_ack_waits()
         self._session_accepted = 0
         self._session_sent = 0
@@ -9061,7 +9070,11 @@ class Machine(QObject):
         self.command_event_history.append(event)
         self._record_black_box_event("command_lifecycle", event)
         if getattr(self, "_telemetry_capture", None) is not None:
-            observe_telemetry(self, "command", {"epoch": self._transport_epoch, **event})
+            fields = {"epoch": self._transport_epoch, **event}
+            if event_name == "sent" and event["command_type"] == "DISPENSE":
+                fields.update(pairs=getattr(command, "param1", None),
+                              tracked=getattr(command, "tracked_dispense", None))
+            observe_telemetry(self, "command", fields)
         command_type = str(getattr(command, "command_type", "") or "").upper()
         lifecycle = str(event_name or "").lower()
         if lifecycle == "canceled":
