@@ -12410,11 +12410,28 @@ class DropletImagingDialog(QtWidgets.QDialog):
             state = str(state_getter() if callable(state_getter) else "idle")
             queue_getter = getattr(getattr(self.controller, "machine", None), "check_if_all_completed", None)
             queue_drained = bool(queue_getter()) if callable(queue_getter) else False
-            if state != "idle" or not queue_drained:
+            stopped_ready = False
+            if (state == "resume_ready" and queue_drained and getattr(self, "simulation_workflow_mode", False)
+                    and raw.get("_transient_candidate_id")):
+                # Recheck the simulator's stopped-stock eligibility at each review and Apply.
+                try:
+                    _, target = self._bridge_result_mode_pair(raw)
+                    profile = self._synthetic_profile_for_target_mode(target)
+                    readiness = self.synthetic_availability_callback(profile)
+                    if not isinstance(readiness, dict) or type(readiness.get("ok")) is not bool:
+                        raise ValueError("invalid readiness result")
+                    stopped_ready = readiness["ok"]
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "code": "application_busy",
+                        "message": f"Cannot verify synthetic recalibration readiness: {exc}",
+                    }
+            if not queue_drained or (state != "idle" and not stopped_ready):
                 return {
                     "ok": False,
                     "code": "application_busy",
-                    "message": "Synthetic calibration Apply requires an idle array and empty simulator queue.",
+                    "message": "Synthetic calibration Apply requires an idle or stopped array and empty simulator queue.",
                 }
         return {"ok": True, "code": "ok", "message": "", "row": raw}
 

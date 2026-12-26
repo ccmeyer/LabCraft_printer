@@ -435,11 +435,19 @@ class SyntheticCalibrationApplicationAdapter:
         if not bool(getattr(state, "regulating_print_pressure", False)):
             return {"ok": False, "code": "pressure_not_regulated", "message": "Regulate print pressure first."}
         array_state = str(self.controller.get_array_run_state())
-        if array_state != "idle" or not bool(self.machine.check_if_all_completed()):
+        stopped = (
+            array_state == "resume_ready"
+            and self.controller._array_context is None
+            and self.controller.get_queue_clear_state()["state"] == "idle"
+            and not self.model.machine_model.is_busy()
+            and not self.model.machine_model.paused
+            and not self.model.machine_model.transport_paused
+        )
+        if (array_state != "idle" and not stopped) or not self.machine.check_if_all_completed():
             return {
                 "ok": False,
                 "code": "application_busy",
-                "message": "Synthetic calibration requires an idle array and empty simulator queue.",
+                "message": "Synthetic calibration requires an idle or stopped array and empty simulator queue.",
             }
         experiment = self.model.experiment_model
         plan = experiment.get_execution_plan_snapshot()
@@ -477,6 +485,15 @@ class SyntheticCalibrationApplicationAdapter:
                 "message": "The loaded head does not resolve to exactly one execution stock.",
             }
         stock = matching[0]
+        if stopped:
+            eligibility = experiment.get_calibration_application_eligibility(
+                stock_id=stock.stock_id, allow_recalibration=True)
+            if not eligibility["ok"] or eligibility["code"] != "recalibration_review":
+                return {
+                    "ok": False,
+                    "code": "application_busy",
+                    "message": "Reconcile the stopped stock before recalibration.",
+                }
         stock_identity = {
             "factor_name": str(stock.factor_name),
             "option_name": str(stock.option_name or ""),
